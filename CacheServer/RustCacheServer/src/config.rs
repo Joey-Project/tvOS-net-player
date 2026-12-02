@@ -35,6 +35,7 @@ pub struct CacheServerOptions {
     pub hls_cache_max_bytes: u64,
     pub hls_cache_high_watermark_percent: u8,
     pub hls_cache_low_watermark_percent: u8,
+    pub hls_origin_recovery_probe_enabled: bool,
     pub lan_transcoding_enabled: bool,
     pub allow_bilibili_login_sessions: bool,
     pub lan_transcoding_ffmpeg_path: PathBuf,
@@ -102,6 +103,7 @@ impl Default for CacheServerOptions {
             hls_cache_max_bytes: DEFAULT_HLS_CACHE_MAX_BYTES,
             hls_cache_high_watermark_percent: 90,
             hls_cache_low_watermark_percent: 80,
+            hls_origin_recovery_probe_enabled: false,
             lan_transcoding_enabled: false,
             allow_bilibili_login_sessions: false,
             lan_transcoding_ffmpeg_path: PathBuf::from("ffmpeg"),
@@ -395,6 +397,9 @@ impl CacheServerOptions {
                         "invalid integer for --Cache:HlsCacheLowWatermarkPercent: {value}"
                     ))
                 })?;
+            }
+            "Cache:HlsOriginRecoveryProbe" => {
+                self.hls_origin_recovery_probe_enabled = parse_bool(&value)?;
             }
             "Cache:LanTranscodingEnabled" => self.lan_transcoding_enabled = parse_bool(&value)?,
             "Cache:LanTranscodingFfmpegPath" => {
@@ -976,6 +981,28 @@ mod tests {
 
         assert!(!options.bbdown_cdn_probe);
         assert_eq!(2, options.bbdown_cdn_parallelism);
+    }
+
+    #[test]
+    fn hls_origin_recovery_probe_option_defaults_off_and_parses_boolean_values() {
+        assert!(!CacheServerOptions::default().hls_origin_recovery_probe_enabled);
+
+        for (value, expected) in [("false", false), ("true", true)] {
+            let options = CacheServerOptions::from_args([
+                "--Cache:HlsOriginRecoveryProbe".to_owned(),
+                value.to_owned(),
+            ])
+            .expect("boolean option should parse");
+            assert_eq!(expected, options.hls_origin_recovery_probe_enabled);
+        }
+
+        assert!(
+            CacheServerOptions::from_args([
+                "--Cache:HlsOriginRecoveryProbe".to_owned(),
+                "maybe".to_owned(),
+            ])
+            .is_err()
+        );
     }
 
     #[test]
