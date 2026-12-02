@@ -344,6 +344,216 @@ private struct PlaybackTimelineDiagnostics {
     }
 }
 
+private final class RenditionSwitchMetricsRecorder: @unchecked Sendable {
+    static let maximumEvents = 64
+
+    private let lock = NSLock()
+    private var observationStarted = false
+    private var unavailable = false
+    private var streamErrorCount = 0
+    private var startsCount = 0
+    private var completionsCount = 0
+    private var droppedCount = 0
+    private var events: [[String: Any]] = []
+
+    func markStarted() {
+        lock.lock()
+        observationStarted = true
+        lock.unlock()
+    }
+
+    func markUnavailable() {
+        lock.lock()
+        observationStarted = true
+        unavailable = true
+        lock.unlock()
+    }
+
+    func markStreamError() {
+        lock.lock()
+        streamErrorCount += 1
+        lock.unlock()
+    }
+
+    func append(_ event: [String: Any], kind: String) {
+        lock.lock()
+        if kind == "switch_start" {
+            startsCount += 1
+        } else {
+            completionsCount += 1
+        }
+        if events.count < Self.maximumEvents {
+            var boundedEvent = event
+            boundedEvent["sequence"] = startsCount + completionsCount
+            events.append(boundedEvent)
+        } else {
+            droppedCount += 1
+        }
+        lock.unlock()
+    }
+
+    func snapshot() -> [String: Any] {
+        lock.lock()
+        defer { lock.unlock() }
+        let totalCount = startsCount + completionsCount
+        let status: String
+        if !observationStarted {
+            status = "not_started"
+        } else if droppedCount > 0 {
+            status = "truncated"
+        } else if unavailable || (streamErrorCount > 0 && totalCount == 0) {
+            status = "unavailable"
+        } else if totalCount == 0 {
+            status = "no_events"
+        } else if streamErrorCount > 0 || startsCount == 0 || completionsCount == 0 {
+            status = "partial"
+        } else {
+            status = "observed"
+        }
+        return [
+            "schema_version": 1,
+            "status": status,
+            "clock": "CLOCK_MONOTONIC",
+            "starts_count": startsCount,
+            "completions_count": completionsCount,
+            "stream_error_count": streamErrorCount,
+            "events": events,
+            "truncated": droppedCount > 0,
+            "dropped_count": droppedCount,
+        ]
+    }
+
+    static func makeEvent(
+        kind: String,
+        mediaTimeSeconds: Double?,
+        callbackMonotonicSeconds: Double?,
+        fromBitrate: Double?,
+        fromSize: CGSize?,
+        toBitrate: Double?,
+        toSize: CGSize?,
+        didSucceed: Bool?
+    ) -> [String: Any] {
+        func finitePositive(_ value: Double?) -> Any {
+            guard let value, value.isFinite, value > 0 else { return NSNull() }
+            return value
+        }
+
+        func dimension(_ value: CGFloat?) -> Any {
+            guard let value, value.isFinite, value > 0, value < CGFloat(Int.max) else { return NSNull() }
+            return Int(value.rounded())
+        }
+
+        let validMediaTime = mediaTimeSeconds.flatMap { $0.isFinite && $0 >= 0 ? $0 : nil }
+        let validCallbackTime = callbackMonotonicSeconds.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
+        return [
+            "kind": kind,
+            "media_time_seconds": validMediaTime as Any? ?? NSNull(),
+            "callback_monotonic_seconds": validCallbackTime as Any? ?? NSNull(),
+            "from_bitrate_bps": finitePositive(fromBitrate),
+            "to_bitrate_bps": finitePositive(toBitrate),
+            "from_width": dimension(fromSize?.width),
+            "from_height": dimension(fromSize?.height),
+            "to_width": dimension(toSize?.width),
+            "to_height": dimension(toSize?.height),
+            "did_succeed": didSucceed as Any? ?? NSNull(),
+        ]
+    }
+
+    static func runSelfTest() throws -> [String] {
+        let normalized = makeEvent(
+            kind: "switch_start",
+            mediaTimeSeconds: .nan,
+            callbackMonotonicSeconds: -1,
+            fromBitrate: -1,
+            fromSize: CGSize(width: 0, height: CGFloat.infinity),
+            toBitrate: 2_500_000,
+            toSize: CGSize(width: 1280, height: 720),
+            didSucceed: nil
+        )
+        guard normalized["media_time_seconds"] is NSNull,
+            normalized["callback_monotonic_seconds"] is NSNull,
+            normalized["from_bitrate_bps"] is NSNull,
+            normalized["from_width"] is NSNull,
+            normalized["from_height"] is NSNull,
+            normalized["to_bitrate_bps"] as? Double == 2_500_000,
+            normalized["to_width"] as? Int == 1280,
+            normalized["to_height"] as? Int == 720,
+            normalized["did_succeed"] is NSNull
+        else {
+            throw ProbeFailure(phase: "self_test", domain: "RenditionSwitchMetrics", code: 1)
+        }
+
+        let empty = RenditionSwitchMetricsRecorder()
+        empty.markStarted()
+        guard empty.snapshot()["status"] as? String == "no_events" else {
+            throw ProbeFailure(phase: "self_test", domain: "RenditionSwitchMetrics", code: 2)
+        }
+
+        let partial = RenditionSwitchMetricsRecorder()
+        partial.markStarted()
+        partial.append(normalized, kind: "switch_start")
+        guard partial.snapshot()["status"] as? String == "partial" else {
+            throw ProbeFailure(phase: "self_test", domain: "RenditionSwitchMetrics", code: 3)
+        }
+
+        let unavailable = RenditionSwitchMetricsRecorder()
+        unavailable.markUnavailable()
+        guard unavailable.snapshot()["status"] as? String == "unavailable" else {
+            throw ProbeFailure(phase: "self_test", domain: "RenditionSwitchMetrics", code: 4)
+        }
+
+        let observed = RenditionSwitchMetricsRecorder()
+        observed.markStarted()
+        observed.append(normalized, kind: "switch_start")
+        observed.append(normalized, kind: "switch_complete")
+        guard observed.snapshot()["status"] as? String == "observed" else {
+            throw ProbeFailure(phase: "self_test", domain: "RenditionSwitchMetrics", code: 5)
+        }
+
+        let bounded = RenditionSwitchMetricsRecorder()
+        bounded.markStarted()
+        for _ in 0...Self.maximumEvents {
+            bounded.append(normalized, kind: "switch_complete")
+        }
+        let boundedSnapshot = bounded.snapshot()
+        guard boundedSnapshot["status"] as? String == "truncated",
+            boundedSnapshot["completions_count"] as? Int == Self.maximumEvents + 1,
+            (boundedSnapshot["events"] as? [[String: Any]])?.count == Self.maximumEvents,
+            boundedSnapshot["truncated"] as? Bool == true,
+            boundedSnapshot["dropped_count"] as? Int == 1
+        else {
+            throw ProbeFailure(phase: "self_test", domain: "RenditionSwitchMetrics", code: 6)
+        }
+        return [
+            "rendition_switch_metrics_sanitize_nonfinite_and_unavailable_fields",
+            "rendition_switch_metrics_report_empty_partial_unavailable_and_observed_states",
+            "rendition_switch_metrics_bound_events_and_report_truncation",
+        ]
+    }
+}
+
+@available(macOS 15.0, *)
+private func renditionSwitchEventRecord(
+    kind: String,
+    mediaTime: CMTime,
+    fromVariant: AVAssetVariant?,
+    toVariant: AVAssetVariant,
+    didSucceed: Bool?
+) -> [String: Any] {
+    let mediaSeconds = CMTimeGetSeconds(mediaTime)
+    let callbackSeconds = try? monotonicClockSeconds()
+    return RenditionSwitchMetricsRecorder.makeEvent(
+        kind: kind,
+        mediaTimeSeconds: mediaSeconds,
+        callbackMonotonicSeconds: callbackSeconds,
+        fromBitrate: fromVariant?.peakBitRate,
+        fromSize: fromVariant?.videoAttributes?.presentationSize,
+        toBitrate: toVariant.peakBitRate,
+        toSize: toVariant.videoAttributes?.presentationSize,
+        didSucceed: didSucceed
+    )
+}
+
 private struct ProbeOptions {
     let url: URL
     let duration: TimeInterval
@@ -977,6 +1187,7 @@ private struct ProbeOptions {
         passed.append(contentsOf: try PlayerErrorLogDiagnostics.runSelfTest())
         passed.append(contentsOf: try LoadedTimeRangeDiagnostics.runSelfTest())
         passed.append(contentsOf: try PlaybackTimelineDiagnostics.runSelfTest())
+        passed.append(contentsOf: try RenditionSwitchMetricsRecorder.runSelfTest())
         passed.append(contentsOf: try RecoveryObservationTrigger.runSelfTest())
         passed.append(contentsOf: try HighPreparationControl.runSelfTest())
         passed.append(contentsOf: try PlaybackPolicy.runSelfTest())
@@ -2230,6 +2441,8 @@ private final class PlaybackProbe {
     private var lastDecodedWidth: Int?
     private var lastDecodedHeight: Int?
     private var playbackTimeline = PlaybackTimelineDiagnostics()
+    private let renditionSwitchMetrics = RenditionSwitchMetricsRecorder()
+    private var renditionSwitchMetricsTasks: [Task<Void, Never>] = []
     private var decodedVideoSizeObservations = BoundedObservations()
     private var accessLogObservations = BoundedObservations()
     private var frameSamples: [[String: Any]] = []
@@ -2295,7 +2508,9 @@ private final class PlaybackProbe {
         let serialized = probe.result(status: "inconclusive", error: nil)
         guard let report = serialized["high_preparation_continuous"] as? [String: Any],
             report["muted_verified"] as? Bool == true,
-            report["automatic_waiting_enabled"] as? Bool == true
+            report["automatic_waiting_enabled"] as? Bool == true,
+            (serialized["avmetrics_rendition_switches"] as? [String: Any])?["status"] as? String
+                == "not_started"
         else {
             throw ProbeFailure(phase: "self_test", domain: "ProbeSelfTest", code: 16)
         }
@@ -2303,7 +2518,9 @@ private final class PlaybackProbe {
         let uncaptured = PlaybackProbe(options: options).result(status: "inconclusive", error: nil)
         guard let uncapturedReport = uncaptured["high_preparation_continuous"] as? [String: Any],
             uncapturedReport["muted_verified"] as? Bool == false,
-            uncapturedReport["automatic_waiting_enabled"] as? Bool == false
+            uncapturedReport["automatic_waiting_enabled"] as? Bool == false,
+            (uncaptured["avmetrics_rendition_switches"] as? [String: Any])?["status"] as? String
+                == "not_started"
         else {
             throw ProbeFailure(phase: "self_test", domain: "ProbeSelfTest", code: 17)
         }
@@ -2313,6 +2530,7 @@ private final class PlaybackProbe {
     func run() async -> (Int32, [String: Any]) {
         do {
             let status = try await execute()
+            await stopRenditionSwitchMetrics()
             captureFinalPlayerState()
             cleanup()
             let acceptedStatus =
@@ -2320,10 +2538,12 @@ private final class PlaybackProbe {
                 || (options.highPreparationContinuous && status == "inconclusive")
             return (acceptedStatus ? 0 : 3, result(status: status, error: nil))
         } catch let failure as ProbeFailure {
+            await stopRenditionSwitchMetrics()
             captureFinalPlayerState()
             cleanup()
             return (2, result(status: status(for: failure), error: failure))
         } catch {
+            await stopRenditionSwitchMetrics()
             captureFinalPlayerState()
             cleanup()
             let failure = ProbeFailure(phase: "runtime", error: error)
@@ -2520,6 +2740,11 @@ private final class PlaybackProbe {
             throw ProbeFailure(phase: "ready", domain: "PlaybackPolicy", code: 2)
         }
         try await inspectAudioEvidence(for: playerItem)
+        if #available(macOS 15.0, *) {
+            startRenditionSwitchMetrics(for: playerItem)
+        } else {
+            renditionSwitchMetrics.markUnavailable()
+        }
         try startPlayback(avPlayer, phase: "continuous_play")
 
         let playbackStart = DispatchTime.now().uptimeNanoseconds
@@ -2540,6 +2765,62 @@ private final class PlaybackProbe {
         }
 
         return videoSizeExpectations.isComplete && decodedFrames > 0 ? "completed" : "inconclusive"
+    }
+
+    @available(macOS 15.0, *)
+    private func startRenditionSwitchMetrics(for playerItem: AVPlayerItem) {
+        renditionSwitchMetrics.markStarted()
+        let starts = playerItem.metrics(forType: AVMetricPlayerItemVariantSwitchStartEvent.self)
+        let completions = playerItem.metrics(forType: AVMetricPlayerItemVariantSwitchEvent.self)
+        let recorder = renditionSwitchMetrics
+        renditionSwitchMetricsTasks = [
+            Task.detached(priority: .utility) {
+                do {
+                    for try await event in starts {
+                        recorder.append(
+                            renditionSwitchEventRecord(
+                                kind: "switch_start",
+                                mediaTime: event.mediaTime,
+                                fromVariant: event.fromVariant,
+                                toVariant: event.toVariant,
+                                didSucceed: nil
+                            ),
+                            kind: "switch_start"
+                        )
+                    }
+                } catch {
+                    if !Task.isCancelled { recorder.markStreamError() }
+                }
+            },
+            Task.detached(priority: .utility) {
+                do {
+                    for try await event in completions {
+                        recorder.append(
+                            renditionSwitchEventRecord(
+                                kind: "switch_complete",
+                                mediaTime: event.mediaTime,
+                                fromVariant: event.fromVariant,
+                                toVariant: event.toVariant,
+                                didSucceed: event.didSucceed
+                            ),
+                            kind: "switch_complete"
+                        )
+                    }
+                } catch {
+                    if !Task.isCancelled { recorder.markStreamError() }
+                }
+            },
+        ]
+    }
+
+    private func stopRenditionSwitchMetrics() async {
+        for task in renditionSwitchMetricsTasks {
+            task.cancel()
+        }
+        for task in renditionSwitchMetricsTasks {
+            await task.value
+        }
+        renditionSwitchMetricsTasks.removeAll()
     }
 
     private func publishHighPreparationReadyIfPlaying(
@@ -3043,6 +3324,7 @@ private final class PlaybackProbe {
                 "item_replacement_count": 0,
                 "buffer_cap_set": false,
             ]
+            value["avmetrics_rendition_switches"] = renditionSwitchMetrics.snapshot()
         }
         if let error {
             value["error"] = ["phase": error.phase, "domain": error.safeDomain, "code": error.code]

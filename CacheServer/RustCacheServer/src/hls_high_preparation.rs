@@ -33,13 +33,18 @@ use crate::{
 };
 
 const HIGH_PREPARATION_HISTORY_LIMIT: usize = 16;
+#[cfg(test)]
+const HIGH_PREPARATION_FULL_HISTORY_LIMIT: usize = 1_024;
 const HIGH_PREPARATION_TRACKED_READER_LIMIT: usize = 64;
 const HIGH_PREPARATION_GLOBAL_JOB_LIMIT: usize = 2;
 const HIGH_PREPARATION_READER_STATE_TTL: Duration = Duration::from_secs(60);
 const HIGH_PREPARATION_COOLDOWN: Duration = Duration::from_secs(10);
 const HIGH_PREPARATION_DEFER_COOLDOWN: Duration = Duration::from_secs(2);
 const HIGH_PREPARATION_ALREADY_READY_COOLDOWN: Duration = Duration::from_secs(15);
+const HIGH_PREPARATION_ORIGIN_PROBE_COOLDOWN: Duration = Duration::from_secs(15);
 const HIGH_PREPARATION_JOB_DEADLINE: Duration = Duration::from_secs(15);
+const HIGH_PREPARATION_ORIGIN_PROBE_MAX_RANGE_BYTES: u64 = 32 * 1024;
+const HIGH_PREPARATION_ORIGIN_PROBE_CACHE_CANDIDATES: usize = 4;
 const HIGH_PREPARATION_PROTECTED_WALL_SECONDS: f64 = 20.0;
 const HIGH_PREPARATION_MEDIA_WINDOW_SECONDS: f64 = 20.0;
 const PLAYHEAD_SEEK_TOLERANCE_SECONDS: f64 = 3.0;
@@ -51,6 +56,9 @@ pub(crate) struct HighPreparationCoordinator {
 
 struct HighPreparationCoordinatorInner {
     enabled: AtomicBool,
+    origin_recovery_probe_client: Option<reqwest::Client>,
+    #[cfg(test)]
+    plan_history_limit: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     job_deadline_millis: std::sync::atomic::AtomicU64,
     state: Mutex<HighPreparationCoordinatorState>,
@@ -62,7 +70,28 @@ struct HighPreparationCoordinatorState {
     next_plan_id: u64,
     readers: HashMap<String, HighPreparationReaderState>,
     active_plans: HashMap<u64, ActivePlanMetrics>,
+    origin_recovery_probe_active: bool,
+    origin_recovery_probe_cooldown_until: Option<Instant>,
+    #[cfg(test)]
+    origin_recovery_probe_attempts: u64,
+    #[cfg(test)]
+    origin_recovery_probe_sample_attempts: u64,
+    #[cfg(test)]
+    origin_recovery_probe_successful_samples: u64,
+    #[cfg(test)]
+    origin_recovery_probe_first_attempt_monotonic_seconds: Option<f64>,
+    #[cfg(test)]
+    origin_recovery_probe_first_success_monotonic_seconds: Option<f64>,
     observation: HighPreparationObservation,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct OriginRecoveryProbeSampleObservation {
+    pub(crate) attempts: u64,
+    pub(crate) successful_samples: u64,
+    pub(crate) first_attempt_monotonic_seconds: Option<f64>,
+    pub(crate) first_successful_sample_monotonic_seconds: Option<f64>,
 }
 
 struct ActivePlanMetrics {
@@ -100,6 +129,8 @@ pub(crate) struct HighPreparationObservation {
     pub(crate) readable_resource_ranges: u64,
     pub(crate) deferred_resource_ranges: u64,
     pub(crate) plan_history: Vec<HighPreparationPlanObservation>,
+    #[cfg(test)]
+    pub(crate) plan_history_overflowed: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -182,9 +213,33 @@ pub(crate) enum HighPreparationDeferReason {
 
 impl Default for HighPreparationCoordinator {
     fn default() -> Self {
+        Self::new(false)
+    }
+}
+
+impl HighPreparationCoordinator {
+    pub(crate) fn new(origin_recovery_probe_enabled: bool) -> Self {
+        let origin_recovery_probe_client = origin_recovery_probe_enabled
+            .then(|| {
+                reqwest::Client::builder()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .retry(reqwest::retry::never())
+                    .build()
+                    .ok()
+            })
+            .flatten();
         Self {
             inner: Arc::new(HighPreparationCoordinatorInner {
                 enabled: AtomicBool::new(true),
+                origin_recovery_probe_client,
+                #[cfg(test)]
+                plan_history_limit: std::sync::atomic::AtomicUsize::new(
+                    if origin_recovery_probe_enabled {
+                        HIGH_PREPARATION_FULL_HISTORY_LIMIT
+                    } else {
+                        HIGH_PREPARATION_HISTORY_LIMIT
+                    },
+                ),
                 #[cfg(test)]
                 job_deadline_millis: std::sync::atomic::AtomicU64::new(0),
                 state: Mutex::new(HighPreparationCoordinatorState::default()),
@@ -192,9 +247,52 @@ impl Default for HighPreparationCoordinator {
             }),
         }
     }
-}
 
-impl HighPreparationCoordinator {
+    fn origin_recovery_probe_client(&self) -> Option<reqwest::Client> {
+        self.inner.origin_recovery_probe_client.clone()
+    }
+
+    fn origin_recovery_probe_enabled(&self) -> bool {
+        self.inner.origin_recovery_probe_client.is_some()
+    }
+
+    fn try_start_origin_recovery_probe(&self) -> Result<(), HighPreparationDeferReason> {
+        let now = Instant::now();
+        let mut state = self
+            .inner
+            .state
+            .lock()
+            .expect("HLS high-preparation coordinator lock poisoned");
+        if state.origin_recovery_probe_active {
+            return Err(HighPreparationDeferReason::AlreadyActive);
+        }
+        if state
+            .origin_recovery_probe_cooldown_until
+            .is_some_and(|until| now < until)
+        {
+            return Err(HighPreparationDeferReason::Cooldown);
+        }
+        state.origin_recovery_probe_active = true;
+        #[cfg(test)]
+        {
+            state.origin_recovery_probe_attempts =
+                state.origin_recovery_probe_attempts.saturating_add(1);
+        }
+        Ok(())
+    }
+
+    fn finish_origin_recovery_probe(&self) {
+        let now = Instant::now();
+        let mut state = self
+            .inner
+            .state
+            .lock()
+            .expect("HLS high-preparation coordinator lock poisoned");
+        state.origin_recovery_probe_active = false;
+        state.origin_recovery_probe_cooldown_until =
+            now.checked_add(HIGH_PREPARATION_ORIGIN_PROBE_COOLDOWN);
+    }
+
     #[cfg(test)]
     pub(crate) fn set_enabled_for_tests(&self, enabled: bool) {
         self.inner.enabled.store(enabled, Ordering::Release);
@@ -216,6 +314,84 @@ impl HighPreparationCoordinator {
             .lock()
             .expect("HLS high-preparation coordinator lock poisoned");
         state.observation.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn runtime_options_for_tests(&self) -> (bool, bool) {
+        (self.enabled(), self.origin_recovery_probe_enabled())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn enable_full_history_for_tests(&self) {
+        self.inner
+            .plan_history_limit
+            .store(HIGH_PREPARATION_FULL_HISTORY_LIMIT, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn origin_recovery_probe_sample_observation_for_tests(
+        &self,
+    ) -> OriginRecoveryProbeSampleObservation {
+        let state = self
+            .inner
+            .state
+            .lock()
+            .expect("HLS high-preparation coordinator lock poisoned");
+        OriginRecoveryProbeSampleObservation {
+            attempts: state.origin_recovery_probe_sample_attempts,
+            successful_samples: state.origin_recovery_probe_successful_samples,
+            first_attempt_monotonic_seconds: state
+                .origin_recovery_probe_first_attempt_monotonic_seconds,
+            first_successful_sample_monotonic_seconds: state
+                .origin_recovery_probe_first_success_monotonic_seconds,
+        }
+    }
+
+    #[cfg(test)]
+    fn record_origin_recovery_probe_sample_attempt(&self) {
+        let timestamp = crate::media_acceptance_tests::monotonic_clock_seconds().ok();
+        let mut state = self
+            .inner
+            .state
+            .lock()
+            .expect("HLS high-preparation coordinator lock poisoned");
+        state.origin_recovery_probe_sample_attempts = state
+            .origin_recovery_probe_sample_attempts
+            .saturating_add(1);
+        if state
+            .origin_recovery_probe_first_attempt_monotonic_seconds
+            .is_none()
+        {
+            state.origin_recovery_probe_first_attempt_monotonic_seconds = timestamp;
+        }
+    }
+
+    #[cfg(test)]
+    fn record_origin_recovery_probe_sample_success(&self) {
+        let timestamp = crate::media_acceptance_tests::monotonic_clock_seconds().ok();
+        let mut state = self
+            .inner
+            .state
+            .lock()
+            .expect("HLS high-preparation coordinator lock poisoned");
+        state.origin_recovery_probe_successful_samples = state
+            .origin_recovery_probe_successful_samples
+            .saturating_add(1);
+        if state
+            .origin_recovery_probe_first_success_monotonic_seconds
+            .is_none()
+        {
+            state.origin_recovery_probe_first_success_monotonic_seconds = timestamp;
+        }
+    }
+
+    #[cfg(test)]
+    fn origin_recovery_probe_attempts_for_tests(&self) -> u64 {
+        self.inner
+            .state
+            .lock()
+            .expect("HLS high-preparation coordinator lock poisoned")
+            .origin_recovery_probe_attempts
     }
 
     fn enabled(&self) -> bool {
@@ -366,7 +542,19 @@ impl HighPreparationCoordinator {
                 reader.cooldown_until = now.checked_add(cooldown);
             }
         }
-        push_observation(&mut state.observation, observation);
+        #[cfg(test)]
+        let (history_limit, fail_closed) = (
+            self.inner.plan_history_limit.load(Ordering::Acquire),
+            self.inner.plan_history_limit.load(Ordering::Acquire) > HIGH_PREPARATION_HISTORY_LIMIT,
+        );
+        #[cfg(not(test))]
+        let (history_limit, fail_closed) = (HIGH_PREPARATION_HISTORY_LIMIT, false);
+        push_observation(
+            &mut state.observation,
+            observation,
+            history_limit,
+            fail_closed,
+        );
     }
 
     fn record_admitted(&self, observation: HighPreparationPlanObservation) {
@@ -383,7 +571,19 @@ impl HighPreparationCoordinator {
                 reader_id: observation.http_reader_id.clone().unwrap_or_default(),
             },
         );
-        push_observation(&mut state.observation, observation);
+        #[cfg(test)]
+        let (history_limit, fail_closed) = (
+            self.inner.plan_history_limit.load(Ordering::Acquire),
+            self.inner.plan_history_limit.load(Ordering::Acquire) > HIGH_PREPARATION_HISTORY_LIMIT,
+        );
+        #[cfg(not(test))]
+        let (history_limit, fail_closed) = (HIGH_PREPARATION_HISTORY_LIMIT, false);
+        push_observation(
+            &mut state.observation,
+            observation,
+            history_limit,
+            fail_closed,
+        );
     }
 
     fn record_initial_inspection(
@@ -532,8 +732,17 @@ impl HighPreparationCoordinator {
 fn push_observation(
     observation: &mut HighPreparationObservation,
     plan: HighPreparationPlanObservation,
+    limit: usize,
+    fail_closed: bool,
 ) {
-    if observation.plan_history.len() >= HIGH_PREPARATION_HISTORY_LIMIT {
+    if observation.plan_history.len() >= limit {
+        if fail_closed {
+            #[cfg(test)]
+            {
+                observation.plan_history_overflowed = true;
+            }
+            return;
+        }
         if let Some(evicted) = observation
             .plan_history
             .iter()
@@ -568,6 +777,7 @@ struct PreparedHighResource {
 struct HighPreparationPlan {
     plan_id: u64,
     epoch: u64,
+    origin_probe_required: bool,
     context_id: String,
     reader_id: String,
     session_id: String,
@@ -598,6 +808,23 @@ impl Drop for HighPreparationReaderJobGuard {
         self.coordinator
             .finish_reader_job(&self.reader_id, self.plan_id);
     }
+}
+
+struct HighPreparationOriginProbeGuard {
+    coordinator: HighPreparationCoordinator,
+}
+
+impl Drop for HighPreparationOriginProbeGuard {
+    fn drop(&mut self) {
+        self.coordinator.finish_origin_recovery_probe();
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum OriginSupplyState {
+    Sufficient,
+    Missing,
+    Insufficient,
 }
 
 struct HighPreparationDraft {
@@ -644,7 +871,7 @@ impl AppState {
             return;
         }
 
-        let Some((epoch, _seek_detected)) =
+        let Some((epoch, seek_detected)) =
             coordinator.observe_reader_sample(http_reader_id, &snapshot)
         else {
             coordinator.record_deferred(
@@ -654,12 +881,21 @@ impl AppState {
             );
             return;
         };
+        if coordinator.origin_recovery_probe_enabled() && seek_detected {
+            coordinator.record_deferred(
+                observation,
+                HighPreparationDeferReason::Seek,
+                HIGH_PREPARATION_DEFER_COOLDOWN,
+            );
+            return;
+        }
 
         let draft = match build_high_preparation_draft(
             self,
             http_reader_id,
             &snapshot,
             epoch,
+            coordinator.origin_recovery_probe_enabled(),
             &mut observation,
         ) {
             Ok(draft) => draft,
@@ -667,6 +903,23 @@ impl AppState {
                 coordinator.record_deferred(observation, reason, HIGH_PREPARATION_DEFER_COOLDOWN);
                 return;
             }
+        };
+
+        let origin_probe_required = if coordinator.origin_recovery_probe_enabled() {
+            match origin_supply_state(self, &draft.resources, snapshot.sample.playback_rate) {
+                OriginSupplyState::Sufficient => false,
+                OriginSupplyState::Missing => true,
+                OriginSupplyState::Insufficient => {
+                    coordinator.record_deferred(
+                        observation,
+                        HighPreparationDeferReason::MissingOriginSupply,
+                        HIGH_PREPARATION_DEFER_COOLDOWN,
+                    );
+                    return;
+                }
+            }
+        } else {
+            false
         };
 
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
@@ -695,6 +948,7 @@ impl AppState {
         let plan = HighPreparationPlan {
             plan_id,
             epoch: draft.epoch,
+            origin_probe_required,
             context_id: draft.context_id,
             reader_id: draft.reader_id,
             session_id: draft.session_id,
@@ -769,6 +1023,7 @@ fn build_high_preparation_draft(
     reader_id: &str,
     snapshot: &PlaybackContextSnapshot,
     epoch: u64,
+    allow_missing_origin_supply: bool,
     observation: &mut HighPreparationPlanObservation,
 ) -> Result<HighPreparationDraft, HighPreparationDeferReason> {
     let handle = state
@@ -849,22 +1104,24 @@ fn build_high_preparation_draft(
         });
     }
 
-    for prepared in &prepared_resources {
-        let required_bitrate = prepared
-            .resource
-            .request
-            .bandwidth
-            .ok_or(HighPreparationDeferReason::MissingOriginSupply)?;
-        let supply = state
-            .cdn_history
-            .recent_origin_supply(&prepared.resource.request)
-            .ok_or(HighPreparationDeferReason::MissingOriginSupply)?;
-        if !optional_preparation_supply_sufficient(
-            supply.throughput_bps,
-            required_bitrate,
-            snapshot.sample.playback_rate,
-        ) {
-            return Err(HighPreparationDeferReason::MissingOriginSupply);
+    if !allow_missing_origin_supply {
+        for prepared in &prepared_resources {
+            let required_bitrate = prepared
+                .resource
+                .request
+                .bandwidth
+                .ok_or(HighPreparationDeferReason::MissingOriginSupply)?;
+            let supply = state
+                .cdn_history
+                .recent_origin_supply(&prepared.resource.request)
+                .ok_or(HighPreparationDeferReason::MissingOriginSupply)?;
+            if !optional_preparation_supply_sufficient(
+                supply.throughput_bps,
+                required_bitrate,
+                snapshot.sample.playback_rate,
+            ) {
+                return Err(HighPreparationDeferReason::MissingOriginSupply);
+            }
         }
     }
 
@@ -894,6 +1151,37 @@ fn build_high_preparation_draft(
         window,
         resources: prepared_resources,
     })
+}
+
+fn origin_supply_state(
+    state: &AppState,
+    resources: &[PreparedHighResource],
+    playback_rate: f64,
+) -> OriginSupplyState {
+    let mut missing = false;
+    for prepared in resources {
+        let Some(required_bitrate) = prepared.resource.request.bandwidth else {
+            return OriginSupplyState::Insufficient;
+        };
+        match state
+            .cdn_history
+            .recent_origin_supply(&prepared.resource.request)
+        {
+            Some(supply)
+                if optional_preparation_supply_sufficient(
+                    supply.throughput_bps,
+                    required_bitrate,
+                    playback_rate,
+                ) => {}
+            Some(_) => return OriginSupplyState::Insufficient,
+            None => missing = true,
+        }
+    }
+    if missing {
+        OriginSupplyState::Missing
+    } else {
+        OriginSupplyState::Sufficient
+    }
 }
 
 fn selected_preparation_bytes(
@@ -1169,6 +1457,347 @@ async fn run_high_preparation(
     }
 }
 
+async fn select_uncached_origin_probe_range<F>(
+    state: &AppState,
+    plan: &HighPreparationPlan,
+    prepared: &PreparedHighResource,
+    control: &F,
+) -> Result<Option<Range<u64>>, HighPreparationDeferReason>
+where
+    F: Fn() -> Option<HighPreparationDeferReason> + Send + Sync,
+{
+    let selected = prepared
+        .map
+        .preparation_range_for_window(plan.window.start_seconds, plan.window.end_seconds())
+        .ok_or(HighPreparationDeferReason::UnsafeWindow)?;
+    let media_span = selected.bytes;
+    if media_span.start >= media_span.end || media_span.end > prepared.map.total_length() {
+        return Err(HighPreparationDeferReason::UnsafeWindow);
+    }
+    let sample_bytes = media_span
+        .end
+        .saturating_sub(media_span.start)
+        .min(HIGH_PREPARATION_ORIGIN_PROBE_MAX_RANGE_BYTES);
+    if sample_bytes == 0 {
+        return Ok(None);
+    }
+
+    for candidate_index in 0..HIGH_PREPARATION_ORIGIN_PROBE_CACHE_CANDIDATES {
+        let offset = (candidate_index as u64).saturating_mul(sample_bytes);
+        let Some(start) = media_span.start.checked_add(offset) else {
+            break;
+        };
+        let Some(end) = start.checked_add(sample_bytes) else {
+            break;
+        };
+        if end > media_span.end {
+            break;
+        }
+        if let Some(reason) = control() {
+            return Err(reason);
+        }
+        let cached = state
+            .hls_cache
+            .read_resource_range(&plan.session_id, &prepared.resource, start..end)
+            .await;
+        if let Some(reason) = control() {
+            return Err(reason);
+        }
+        match cached {
+            Ok(None) => return Ok(Some(start..end)),
+            Ok(Some(bytes)) if bytes.len() as u64 == sample_bytes => {}
+            Ok(Some(_)) | Err(_) => {
+                return Err(HighPreparationDeferReason::CacheInspectionUnavailable);
+            }
+        }
+    }
+    Ok(None)
+}
+
+async fn select_origin_probe_requests<F>(
+    state: &AppState,
+    plan: &HighPreparationPlan,
+    playback_rate: f64,
+    control: &F,
+) -> Result<Option<Vec<PreparedHighResource>>, HighPreparationDeferReason>
+where
+    F: Fn() -> Option<HighPreparationDeferReason> + Send + Sync,
+{
+    let mut requests = Vec::new();
+    for prepared in &plan.resources {
+        let Some(required_bitrate) = prepared.resource.request.bandwidth else {
+            return Err(HighPreparationDeferReason::MissingOriginSupply);
+        };
+        match state
+            .cdn_history
+            .recent_origin_supply(&prepared.resource.request)
+        {
+            Some(supply)
+                if optional_preparation_supply_sufficient(
+                    supply.throughput_bps,
+                    required_bitrate,
+                    playback_rate,
+                ) =>
+            {
+                continue;
+            }
+            Some(_) => return Err(HighPreparationDeferReason::MissingOriginSupply),
+            None => {}
+        }
+
+        let Some(bytes) =
+            select_uncached_origin_probe_range(state, plan, prepared, control).await?
+        else {
+            return Ok(None);
+        };
+        requests.push(PreparedHighResource {
+            resource: prepared.resource.clone(),
+            map: Arc::clone(&prepared.map),
+            bytes,
+        });
+    }
+    Ok(Some(requests))
+}
+
+fn current_playback_sample(
+    state: &AppState,
+    plan: &HighPreparationPlan,
+) -> Option<PlaybackTimingSample> {
+    let snapshot = state.current_hls_playback_context_for_reader(&plan.reader_id)?;
+    (snapshot.context_id == plan.context_id
+        && snapshot.session_id == plan.session_id
+        && snapshot.session_generation == plan.session_generation)
+        .then_some(snapshot.sample)
+}
+
+enum OriginProbeStatus {
+    Continue,
+    WindowReadable,
+}
+
+fn control_failure(
+    reason: HighPreparationDeferReason,
+) -> (HighPreparationPlanOutcome, HighPreparationDeferReason) {
+    let outcome = if reason == HighPreparationDeferReason::MissingOriginSupply {
+        HighPreparationPlanOutcome::Deferred
+    } else {
+        HighPreparationPlanOutcome::Cancelled
+    };
+    (outcome, reason)
+}
+
+fn finish_plan_without_ranges(
+    coordinator: &HighPreparationCoordinator,
+    plan: &HighPreparationPlan,
+    outcome: HighPreparationPlanOutcome,
+    reason: HighPreparationDeferReason,
+) {
+    coordinator.finish_plan(
+        plan.plan_id,
+        outcome,
+        Some(reason),
+        0,
+        false,
+        &vec![false; plan.resources.len()],
+    );
+}
+
+async fn run_origin_recovery_probe(
+    state: &AppState,
+    coordinator: &HighPreparationCoordinator,
+    plan: &HighPreparationPlan,
+    readiness_targets: &[PlaybackPreparationReadinessTarget<'_>],
+) -> Result<OriginProbeStatus, (HighPreparationPlanOutcome, HighPreparationDeferReason)> {
+    let control = || plan_control_reason(state, coordinator, plan, false);
+    if let Some(reason) = control() {
+        return Err(control_failure(reason));
+    }
+    let Some(sample) = current_playback_sample(state, plan) else {
+        return Err(control_failure(
+            HighPreparationDeferReason::OwnershipChanged,
+        ));
+    };
+    match origin_supply_state(state, &plan.resources, sample.playback_rate) {
+        OriginSupplyState::Sufficient => return Ok(OriginProbeStatus::Continue),
+        OriginSupplyState::Insufficient => {
+            return Err((
+                HighPreparationPlanOutcome::Deferred,
+                HighPreparationDeferReason::MissingOriginSupply,
+            ));
+        }
+        OriginSupplyState::Missing => {}
+    }
+    let Some(client) = coordinator.origin_recovery_probe_client() else {
+        return Err((
+            HighPreparationPlanOutcome::Deferred,
+            HighPreparationDeferReason::MissingOriginSupply,
+        ));
+    };
+    let selected_requests =
+        select_origin_probe_requests(state, plan, sample.playback_rate, &control).await;
+    let mut selected_requests = match selected_requests {
+        Ok(Some(requests)) => requests,
+        Ok(None) => {
+            return Err((
+                HighPreparationPlanOutcome::Deferred,
+                HighPreparationDeferReason::MissingOriginSupply,
+            ));
+        }
+        Err(reason) => {
+            return Err(control().map_or(
+                (HighPreparationPlanOutcome::Deferred, reason),
+                control_failure,
+            ));
+        }
+    };
+    if let Some(reason) = control() {
+        return Err(control_failure(reason));
+    }
+    let Some(sample) = current_playback_sample(state, plan) else {
+        return Err(control_failure(
+            HighPreparationDeferReason::OwnershipChanged,
+        ));
+    };
+    match origin_supply_state(state, &plan.resources, sample.playback_rate) {
+        OriginSupplyState::Sufficient => return Ok(OriginProbeStatus::Continue),
+        OriginSupplyState::Insufficient => {
+            return Err((
+                HighPreparationPlanOutcome::Deferred,
+                HighPreparationDeferReason::MissingOriginSupply,
+            ));
+        }
+        OriginSupplyState::Missing => {}
+    }
+    selected_requests.retain(|prepared| {
+        state
+            .cdn_history
+            .recent_origin_supply(&prepared.resource.request)
+            .is_none()
+    });
+    if selected_requests.is_empty() {
+        return Err((
+            HighPreparationPlanOutcome::Deferred,
+            HighPreparationDeferReason::MissingOriginSupply,
+        ));
+    }
+    match coordinator.try_start_origin_recovery_probe() {
+        Ok(()) => {}
+        Err(reason) => return Err((HighPreparationPlanOutcome::Deferred, reason)),
+    }
+    let probe_guard = HighPreparationOriginProbeGuard {
+        coordinator: coordinator.clone(),
+    };
+    let requests = selected_requests
+        .iter()
+        .map(|prepared| PlaybackPreparationRequest {
+            resource: &prepared.resource,
+            requested: prepared.bytes.clone(),
+        })
+        .collect::<Vec<_>>();
+    let sample_control = || match control() {
+        None => HlsCacheFillControl::Continue,
+        Some(_) => HlsCacheFillControl::Cancel,
+    };
+    #[cfg(test)]
+    coordinator.record_origin_recovery_probe_sample_attempt();
+    let sample_result = state
+        .hls_cache
+        .sample_playback_preparation(
+            &client,
+            PlaybackPreparationBatch {
+                session_id: &plan.session_id,
+                requests: &requests,
+            },
+            &sample_control,
+        )
+        .await;
+    drop(probe_guard);
+    match sample_result {
+        Ok(ranges) if ranges.len() == requests.len() => {}
+        Ok(_) => {
+            return Err((
+                HighPreparationPlanOutcome::Failed,
+                HighPreparationDeferReason::RangeFailure,
+            ));
+        }
+        Err(PlaybackPreparationError::Range(HlsRangeError::Preempted)) => {
+            return Err((
+                HighPreparationPlanOutcome::Deferred,
+                HighPreparationDeferReason::Preempted,
+            ));
+        }
+        Err(PlaybackPreparationError::Range(HlsRangeError::Cancelled)) => {
+            return Err(control().map_or(
+                (
+                    HighPreparationPlanOutcome::Failed,
+                    HighPreparationDeferReason::RangeFailure,
+                ),
+                control_failure,
+            ));
+        }
+        Err(PlaybackPreparationError::Range(
+            HlsRangeError::SessionRemoving | HlsRangeError::IdentityChanged,
+        )) => {
+            return Err(control_failure(
+                HighPreparationDeferReason::OwnershipChanged,
+            ));
+        }
+        Err(_) => {
+            return Err((
+                HighPreparationPlanOutcome::Failed,
+                HighPreparationDeferReason::RangeFailure,
+            ));
+        }
+    }
+    if let Some(reason) = control() {
+        return Err(control_failure(reason));
+    }
+    let Some(sample) = current_playback_sample(state, plan) else {
+        return Err(control_failure(
+            HighPreparationDeferReason::OwnershipChanged,
+        ));
+    };
+    if origin_supply_state(state, &plan.resources, sample.playback_rate)
+        != OriginSupplyState::Sufficient
+    {
+        return Err((
+            HighPreparationPlanOutcome::Deferred,
+            HighPreparationDeferReason::MissingOriginSupply,
+        ));
+    }
+    #[cfg(test)]
+    coordinator.record_origin_recovery_probe_sample_success();
+    let inspection = state
+        .hls_cache
+        .inspect_cached_playback_preparation_window(
+            &plan.session_id,
+            plan.session_generation,
+            &plan.target,
+            plan.window,
+            readiness_targets,
+        )
+        .await;
+    coordinator.record_initial_inspection(
+        plan.plan_id,
+        inspection,
+        match inspection.state {
+            CacheWindowState::Readable => Some(true),
+            CacheWindowState::Missing => Some(false),
+            CacheWindowState::Unknown => None,
+        },
+    );
+    match inspection.state {
+        CacheWindowState::Readable => Ok(OriginProbeStatus::WindowReadable),
+        CacheWindowState::Missing if inspection.reason == CacheWindowReason::NotCached => {
+            Ok(OriginProbeStatus::Continue)
+        }
+        CacheWindowState::Missing | CacheWindowState::Unknown => Err((
+            HighPreparationPlanOutcome::Deferred,
+            HighPreparationDeferReason::CacheInspectionUnavailable,
+        )),
+    }
+}
+
 async fn run_high_preparation_inner(
     state: Arc<AppState>,
     coordinator: HighPreparationCoordinator,
@@ -1229,21 +1858,46 @@ async fn run_high_preparation_inner(
         }
     }
 
+    if plan.origin_probe_required {
+        match run_origin_recovery_probe(&state, &coordinator, &plan, &readiness_targets).await {
+            Ok(OriginProbeStatus::Continue) => {}
+            Ok(OriginProbeStatus::WindowReadable) => {
+                coordinator.finish_plan(
+                    plan.plan_id,
+                    HighPreparationPlanOutcome::Deferred,
+                    Some(HighPreparationDeferReason::WindowAlreadyReadable),
+                    plan.resources.len(),
+                    true,
+                    &vec![true; plan.resources.len()],
+                );
+                return;
+            }
+            Err((outcome, reason)) => {
+                finish_plan_without_ranges(&coordinator, &plan, outcome, reason);
+                return;
+            }
+        }
+    }
+
     let cancel_reason = Arc::new(Mutex::new(None));
     let control_state = Arc::clone(&state);
     let control_coordinator = coordinator.clone();
     let control_plan = plan.clone();
     let control_cancel_reason = Arc::clone(&cancel_reason);
-    let control =
-        move || match plan_control_reason(&control_state, &control_coordinator, &control_plan) {
-            None => HlsCacheFillControl::Continue,
-            Some(reason) => {
-                *control_cancel_reason
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(reason);
-                HlsCacheFillControl::Cancel
-            }
-        };
+    let control = move || match plan_control_reason(
+        &control_state,
+        &control_coordinator,
+        &control_plan,
+        true,
+    ) {
+        None => HlsCacheFillControl::Continue,
+        Some(reason) => {
+            *control_cancel_reason
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(reason);
+            HlsCacheFillControl::Cancel
+        }
+    };
 
     let requests = plan
         .resources
@@ -1280,7 +1934,7 @@ async fn run_high_preparation_inner(
         .await;
     coordinator.record_final_inspection(plan.plan_id, final_inspection);
     let window_readable = final_inspection.state == CacheWindowState::Readable;
-    let current_reason = plan_control_reason(&state, &coordinator, &plan);
+    let current_reason = plan_control_reason(&state, &coordinator, &plan, true);
     let cancellation_reason = *cancel_reason
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1348,6 +2002,7 @@ fn plan_control_reason(
     state: &AppState,
     coordinator: &HighPreparationCoordinator,
     plan: &HighPreparationPlan,
+    require_origin_supply: bool,
 ) -> Option<HighPreparationDeferReason> {
     if !coordinator.enabled() {
         return Some(HighPreparationDeferReason::Disabled);
@@ -1413,20 +2068,37 @@ fn plan_control_reason(
         if !Arc::ptr_eq(&prepared.map, &current_map) {
             return Some(HighPreparationDeferReason::MissingSidxMap);
         }
-        let Some(required_bitrate) = prepared.resource.request.bandwidth else {
-            return Some(HighPreparationDeferReason::MissingOriginSupply);
-        };
-        let Some(supply) = state
-            .cdn_history
-            .recent_origin_supply(&prepared.resource.request)
-        else {
-            return Some(HighPreparationDeferReason::MissingOriginSupply);
-        };
-        if !optional_preparation_supply_sufficient(
-            supply.throughput_bps,
-            required_bitrate,
-            snapshot.sample.playback_rate,
-        ) {
+        if !coordinator.origin_recovery_probe_enabled() {
+            let Some(required_bitrate) = prepared.resource.request.bandwidth else {
+                return Some(HighPreparationDeferReason::MissingOriginSupply);
+            };
+            let Some(supply) = state
+                .cdn_history
+                .recent_origin_supply(&prepared.resource.request)
+            else {
+                return Some(HighPreparationDeferReason::MissingOriginSupply);
+            };
+            if !optional_preparation_supply_sufficient(
+                supply.throughput_bps,
+                required_bitrate,
+                snapshot.sample.playback_rate,
+            ) {
+                return Some(HighPreparationDeferReason::MissingOriginSupply);
+            }
+        }
+    }
+    if coordinator.origin_recovery_probe_enabled() {
+        let progress = state
+            .hls_playback_progress
+            .snapshot_for_session(&plan.session_id);
+        if progress.is_some_and(|progress| progress.last_intent == PlaybackProgressIntent::Seek) {
+            return Some(HighPreparationDeferReason::Seek);
+        }
+        let origin_supply =
+            origin_supply_state(state, &plan.resources, snapshot.sample.playback_rate);
+        if (require_origin_supply && origin_supply != OriginSupplyState::Sufficient)
+            || (!require_origin_supply && origin_supply == OriginSupplyState::Insufficient)
+        {
             return Some(HighPreparationDeferReason::MissingOriginSupply);
         }
     }
@@ -1493,6 +2165,7 @@ mod integration_tests {
         resource: String,
         range: Range<usize>,
         body_bytes: usize,
+        status: StatusCode,
     }
 
     struct OriginGate {
@@ -1507,6 +2180,7 @@ mod integration_tests {
         resources: HashMap<String, Vec<u8>>,
         requests: Mutex<Vec<OriginRange>>,
         gate: Option<Arc<OriginGate>>,
+        fail_video_ranges: AtomicBool,
     }
 
     impl OriginState {
@@ -1560,6 +2234,26 @@ mod integration_tests {
             None => 0..data.len(),
         };
 
+        if resource == "video"
+            && headers.contains_key(header::RANGE)
+            && state.fail_video_ranges.load(Ordering::Acquire)
+        {
+            state
+                .requests
+                .lock()
+                .expect("origin request list should remain available")
+                .push(OriginRange {
+                    resource: resource.to_owned(),
+                    range,
+                    body_bytes: 0,
+                    status: StatusCode::SERVICE_UNAVAILABLE,
+                });
+            return Response::builder()
+                .status(StatusCode::SERVICE_UNAVAILABLE)
+                .body(Body::empty())
+                .expect("service-unavailable response should build");
+        }
+
         if let Some(gate) = &state.gate
             && gate.enabled.load(Ordering::Acquire)
             && resource == "video"
@@ -1582,6 +2276,11 @@ mod integration_tests {
                 resource: resource.to_owned(),
                 range: range.clone(),
                 body_bytes: body.len(),
+                status: if headers.contains_key(header::RANGE) {
+                    StatusCode::PARTIAL_CONTENT
+                } else {
+                    StatusCode::OK
+                },
             });
         let status = if headers.contains_key(header::RANGE) {
             StatusCode::PARTIAL_CONTENT
@@ -1642,6 +2341,21 @@ mod integration_tests {
             with_gate: bool,
             include_trailing_sentinel: bool,
         ) -> Self {
+            Self::new_with_audio_fragment_bytes(
+                with_gate,
+                include_trailing_sentinel,
+                FRAGMENT_BYTES,
+                FRAGMENT_BYTES / 2,
+            )
+            .await
+        }
+
+        async fn new_with_audio_fragment_bytes(
+            with_gate: bool,
+            include_trailing_sentinel: bool,
+            video_fragment_bytes: usize,
+            audio_fragment_bytes: usize,
+        ) -> Self {
             let temp = tempfile::tempdir().expect("fixture cache directory should be created");
             let root = temp
                 .path()
@@ -1663,8 +2377,8 @@ mod integration_tests {
             } else {
                 &[10_000, 15_000, 15_000, 10_000]
             };
-            let video = indexed_mp4(video_durations, FRAGMENT_BYTES, 0x31);
-            let audio = indexed_mp4(audio_durations, FRAGMENT_BYTES / 2, 0x72);
+            let video = indexed_mp4(video_durations, video_fragment_bytes, 0x31);
+            let audio = indexed_mp4(audio_durations, audio_fragment_bytes, 0x72);
             let (release, _) = watch::channel(false);
             let gate = with_gate.then(|| {
                 Arc::new(OriginGate {
@@ -1682,6 +2396,7 @@ mod integration_tests {
                 resources,
                 requests: Mutex::new(Vec::new()),
                 gate: gate.clone(),
+                fail_video_ranges: AtomicBool::new(false),
             });
 
             let origin_listener = TcpListener::bind("127.0.0.1:0")
@@ -2673,6 +3388,421 @@ mod integration_tests {
     }
 
     #[tokio::test]
+    async fn real_small_playback_preparation_samples_enable_same_av_window() {
+        const SAMPLE_BYTES: u64 = 32 * 1024;
+
+        let harness =
+            Harness::new_with_audio_fragment_bytes(false, true, 1_750_000, 1_750_000).await;
+        harness.load_maps().await;
+        let resources = harness.resource_pairs();
+        let origin_before_baseline = harness.origin.ranges().len();
+        let mut maps = HashMap::new();
+        for (name, resource) in &resources {
+            maps.insert(
+                name.clone(),
+                harness
+                    .state
+                    .hls_cache
+                    .playback_sidx_map(SESSION_ID, harness.generation, resource)
+                    .expect("playlist should register exact SIDX maps"),
+            );
+        }
+        let target_window = PlaybackWindow::new(20.0, 20.0).unwrap();
+        let mut target_ranges = Vec::new();
+        for (name, resource) in &resources {
+            let map = maps.get(name).expect("resource map should be registered");
+            let selected = map
+                .preparation_range_for_window(20.0, 40.0)
+                .expect("target window should overlap indexed media");
+            let bytes = selected_preparation_bytes(map, &selected)
+                .expect("target media bytes should be selectable");
+            target_ranges.push((name.clone(), resource.clone(), map.clone(), bytes));
+        }
+        let readiness_targets = target_ranges
+            .iter()
+            .map(
+                |(_, resource, map, bytes)| PlaybackPreparationReadinessTarget {
+                    resource,
+                    map: Arc::clone(map),
+                    requested: bytes.clone(),
+                },
+            )
+            .collect::<Vec<_>>();
+        let initial_inspection = harness
+            .state
+            .hls_cache
+            .inspect_cached_playback_preparation_window(
+                SESSION_ID,
+                harness.generation,
+                &harness.session.variant,
+                target_window,
+                &readiness_targets,
+            )
+            .await;
+        assert_eq!(CacheWindowState::Missing, initial_inspection.state);
+        assert_eq!(CacheWindowReason::NotCached, initial_inspection.reason);
+
+        let baseline = harness.open_context().await;
+        let _baseline_update = harness.update_context(&baseline, 0.0, 20.0, 1.0).await;
+        let baseline_plan = harness
+            .state
+            .hls_high_preparation
+            .observation_for_tests()
+            .plan_history
+            .into_iter()
+            .rev()
+            .find(|plan| plan.context_id.as_deref() == Some(baseline.context_id.as_str()))
+            .expect("baseline context should be observed");
+        assert_eq!(
+            Some(HighPreparationDeferReason::MissingOriginSupply),
+            baseline_plan.defer_reason
+        );
+        assert_eq!(HighPreparationPlanOutcome::Deferred, baseline_plan.outcome);
+        assert_eq!(origin_before_baseline, harness.origin.ranges().len());
+
+        let mut sample_requests = Vec::new();
+        let mut sample_names = Vec::new();
+        for (name, resource) in &resources {
+            let map = harness
+                .state
+                .hls_cache
+                .playback_sidx_map(SESSION_ID, harness.generation, resource)
+                .expect("sample map should remain registered");
+            let indexed = map
+                .preparation_range_for_window(0.0, 1.0)
+                .expect("sample window should select a real SIDX media range");
+            let sample_start = indexed.bytes.start.max(768 * 1024);
+            let sample = sample_start..sample_start + SAMPLE_BYTES;
+            assert!(
+                sample.end <= indexed.bytes.end,
+                "sample must stay in its SIDX range"
+            );
+            assert!(
+                target_ranges.iter().all(|(target_name, _, _, target)| {
+                    target_name != name || sample.end <= target.start || sample.start >= target.end
+                }),
+                "sample must not overlap its resource's target span"
+            );
+            assert!(
+                indexed.end_seconds <= 20.0,
+                "sample SIDX range should precede the target window"
+            );
+            sample_names.push(name.clone());
+            sample_requests.push(PlaybackPreparationRequest {
+                resource,
+                requested: sample,
+            });
+        }
+        harness
+            .origin
+            .fail_video_ranges
+            .store(true, Ordering::Release);
+        let failed_sample_cursor = harness.origin.ranges().len();
+        let sample_control = || HlsCacheFillControl::Continue;
+        let failed_sample_result = harness
+            .state
+            .hls_cache
+            .prepare_playback_batch(
+                &harness.state.hls_upstream_client,
+                PlaybackPreparationBatch {
+                    session_id: SESSION_ID,
+                    requests: &sample_requests,
+                },
+                &sample_control,
+            )
+            .await;
+        assert!(failed_sample_result.is_err());
+        let failed_sample_ranges = harness.origin.ranges()[failed_sample_cursor..].to_vec();
+        assert!(failed_sample_ranges.iter().any(|origin| {
+            origin.resource == "video" && origin.status == StatusCode::SERVICE_UNAVAILABLE
+        }));
+        assert_eq!(
+            None,
+            harness
+                .state
+                .cdn_history
+                .recent_origin_supply(&harness.session.variant.video.request),
+            "a failed video sample must not create origin supply evidence"
+        );
+        let video_sample = sample_requests
+            .iter()
+            .find(|request| {
+                request.resource.request.kind
+                    == crate::bbdown_adapter::BilibiliMediaRequestKind::Video
+            })
+            .expect("video sample should be in the bounded batch");
+        assert_eq!(
+            None,
+            harness
+                .state
+                .hls_cache
+                .read_resource_range(
+                    SESSION_ID,
+                    video_sample.resource,
+                    video_sample.requested.clone(),
+                )
+                .await
+                .expect("failed video sample cache inspection should complete")
+        );
+        let after_failure_inspection = harness
+            .state
+            .hls_cache
+            .inspect_cached_playback_preparation_window(
+                SESSION_ID,
+                harness.generation,
+                &harness.session.variant,
+                target_window,
+                &readiness_targets,
+            )
+            .await;
+        assert_eq!(CacheWindowState::Missing, after_failure_inspection.state);
+        harness
+            .origin
+            .fail_video_ranges
+            .store(false, Ordering::Release);
+
+        let sample_origin_cursor = harness.origin.ranges().len();
+        let sample_started_at = Instant::now();
+        let sample_result = harness
+            .state
+            .hls_cache
+            .prepare_playback_batch(
+                &harness.state.hls_upstream_client,
+                PlaybackPreparationBatch {
+                    session_id: SESSION_ID,
+                    requests: &sample_requests,
+                },
+                &sample_control,
+            )
+            .await
+            .expect("small real SIDX samples should complete through playback preparation");
+        let sample_elapsed = sample_started_at.elapsed();
+        assert_eq!(sample_requests.len(), sample_result.len());
+        let sample_origin_ranges = harness.origin.ranges()[sample_origin_cursor..].to_vec();
+        for (name, request) in sample_names.iter().zip(&sample_requests) {
+            assert!(
+                sample_origin_ranges.iter().any(|origin| {
+                    origin.resource == *name
+                        && origin.range.start <= request.requested.start as usize
+                        && origin.range.end >= request.requested.end as usize
+                        && origin.body_bytes > 0
+                }),
+                "real 206 origin range should cover each small sample"
+            );
+        }
+        for (_, resource) in &resources {
+            let supply = harness
+                .state
+                .cdn_history
+                .recent_origin_supply(&resource.request)
+                .expect("completed real sample should publish measured origin supply");
+            assert!(optional_preparation_supply_sufficient(
+                supply.throughput_bps,
+                resource.request.bandwidth.unwrap(),
+                1.0,
+            ));
+        }
+        let after_sample_inspection = harness
+            .state
+            .hls_cache
+            .inspect_cached_playback_preparation_window(
+                SESSION_ID,
+                harness.generation,
+                &harness.session.variant,
+                target_window,
+                &readiness_targets,
+            )
+            .await;
+        assert_eq!(CacheWindowState::Missing, after_sample_inspection.state);
+        assert_eq!(CacheWindowReason::NotCached, after_sample_inspection.reason);
+        harness.close_context(&baseline.context_id).await;
+        tokio::time::sleep(HIGH_PREPARATION_DEFER_COOLDOWN).await;
+        let measured_context = harness.open_context().await;
+        let measured_update = harness
+            .update_context(&measured_context, 0.0, 20.0, 1.0)
+            .await;
+        let heartbeat = async {
+            let mut ticket = measured_update.clone();
+            let mut interval = tokio::time::interval(Duration::from_secs(2));
+            interval.tick().await;
+            loop {
+                interval.tick().await;
+                ticket = harness.update_context(&ticket, 0.0, 20.0, 1.0).await;
+            }
+        };
+        let plan = tokio::select! {
+            plan = wait_for_terminal_plan(
+                &harness.state,
+                &measured_update.context_id,
+                Duration::from_secs(16),
+            ) => plan,
+            () = heartbeat => unreachable!("playback heartbeat loop must remain pending"),
+        };
+        assert_eq!(HighPreparationPlanOutcome::Completed, plan.outcome);
+        assert_eq!(Some(false), plan.initial_window_readable);
+        assert_eq!(None, plan.defer_reason);
+        assert!(plan.window_readable);
+        assert_eq!(2, plan.readable_resource_ranges);
+        assert_eq!(0, plan.deferred_resource_ranges);
+        let final_inspection = plan
+            .final_inspection
+            .expect("terminal target inspection should be recorded");
+        assert_eq!(CacheWindowState::Readable, final_inspection.state);
+        assert_eq!(CacheWindowReason::None, final_inspection.reason);
+
+        let all_origin_ranges = harness.origin.ranges();
+        let preparation_origin_ranges =
+            &all_origin_ranges[sample_origin_cursor + sample_origin_ranges.len()..];
+        for (name, _, _, target) in &target_ranges {
+            assert!(
+                preparation_origin_ranges.iter().any(|origin| {
+                    origin.resource == *name
+                        && origin.range.start < target.end as usize
+                        && origin.range.end > target.start as usize
+                        && origin.body_bytes > 0
+                }),
+                "coordinator preparation should fetch target bytes for {name}"
+            );
+        }
+        assert!(
+            sample_origin_ranges
+                .iter()
+                .all(|sample| target_ranges
+                    .iter()
+                    .all(|(name, _, _, target)| name != &sample.resource
+                        || sample.range.end <= target.start as usize
+                        || sample.range.start >= target.end as usize)),
+            "sample requests must remain distinct from target preparation ranges"
+        );
+        eprintln!(
+            "real playback-preparation sample elapsed={sample_elapsed:?}; sample_requested_bytes={}; sample_origin_body_bytes={}; target_window=20..40s; target_resources=2",
+            sample_requests
+                .iter()
+                .map(|request| request.requested.end - request.requested.start)
+                .sum::<u64>(),
+            sample_origin_ranges
+                .iter()
+                .map(|range| range.body_bytes as u64)
+                .sum::<u64>()
+        );
+    }
+
+    #[tokio::test]
+    async fn origin_recovery_probe_is_opt_in_and_waits_for_safe_buffer() {
+        let disabled = Harness::new(false).await;
+        disabled.load_maps().await;
+        let disabled_origin_cursor = disabled.origin.ranges().len();
+        let disabled_context = disabled.open_context().await;
+        disabled
+            .update_context(&disabled_context, 0.0, 20.0, 1.0)
+            .await;
+        let disabled_plan = disabled
+            .state
+            .hls_high_preparation
+            .observation_for_tests()
+            .plan_history
+            .into_iter()
+            .rev()
+            .find(|plan| plan.context_id.as_deref() == Some(disabled_context.context_id.as_str()))
+            .expect("default-off coordinator should preserve the supply defer");
+        assert_eq!(
+            Some(HighPreparationDeferReason::MissingOriginSupply),
+            disabled_plan.defer_reason
+        );
+        assert_eq!(
+            disabled_origin_cursor,
+            disabled.origin.ranges().len(),
+            "default-off updates must not issue origin samples"
+        );
+        assert_eq!(
+            0,
+            disabled
+                .state
+                .hls_high_preparation
+                .origin_recovery_probe_attempts_for_tests()
+        );
+
+        let mut enabled = Harness::new(false).await;
+        enabled.state.hls_high_preparation = HighPreparationCoordinator::new(true);
+        enabled.load_maps().await;
+        let origin_cursor = enabled.origin.ranges().len();
+        let context = enabled.open_context().await;
+        let unsafe_update = enabled.update_context(&context, 0.0, 19.9, 1.0).await;
+        let insufficient_buffer = enabled
+            .state
+            .hls_high_preparation
+            .observation_for_tests()
+            .plan_history
+            .into_iter()
+            .rev()
+            .find(|plan| plan.context_id.as_deref() == Some(context.context_id.as_str()))
+            .expect("unsafe timing should be observed");
+        assert_eq!(
+            Some(HighPreparationDeferReason::InsufficientBuffer),
+            insufficient_buffer.defer_reason
+        );
+        assert_eq!(origin_cursor, enabled.origin.ranges().len());
+        assert_eq!(
+            0,
+            enabled
+                .state
+                .hls_high_preparation
+                .origin_recovery_probe_attempts_for_tests()
+        );
+
+        tokio::time::sleep(HIGH_PREPARATION_DEFER_COOLDOWN).await;
+        let update = enabled.update_context(&unsafe_update, 0.0, 20.0, 1.0).await;
+        let heartbeat = async {
+            let mut ticket = update.clone();
+            let mut interval = tokio::time::interval(Duration::from_secs(2));
+            interval.tick().await;
+            loop {
+                interval.tick().await;
+                ticket = enabled.update_context(&ticket, 0.0, 20.0, 1.0).await;
+            }
+        };
+        let plan = tokio::select! {
+            plan = wait_for_terminal_plan(
+                &enabled.state,
+                &context.context_id,
+                Duration::from_secs(16),
+            ) => plan,
+            () = heartbeat => unreachable!("playback heartbeat loop must remain pending"),
+        };
+        assert_eq!(HighPreparationPlanOutcome::Completed, plan.outcome);
+        assert_eq!(
+            1,
+            enabled
+                .state
+                .hls_high_preparation
+                .origin_recovery_probe_attempts_for_tests(),
+            "one bounded origin sample must precede full-window completion"
+        );
+        assert_eq!(Some(false), plan.initial_window_readable);
+        assert!(plan.window_readable);
+        assert_eq!(2, plan.requested_resource_ranges);
+        assert_eq!(
+            CacheWindowState::Readable,
+            plan.final_inspection
+                .expect("normal preparation must perform final readiness inspection")
+                .state
+        );
+
+        let origin_ranges = enabled.origin.ranges();
+        let origin_ranges = &origin_ranges[origin_cursor..];
+        for (name, _) in enabled.resource_pairs() {
+            assert!(
+                origin_ranges.iter().any(|origin| {
+                    origin.resource == name
+                        && origin.status == StatusCode::PARTIAL_CONTENT
+                        && origin.body_bytes > 0
+                }),
+                "successful sample and normal preparation should serve {name}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn loaded_end_progress_preserves_active_plan_and_seek_retires_it() {
         let harness = Harness::new(true).await;
         harness.load_maps().await;
@@ -2717,6 +3847,7 @@ mod integration_tests {
             READER_ID,
             &snapshot,
             epoch,
+            false,
             &mut observation,
         )
         .expect("fresh in-flight fixture plan should remain eligible");
@@ -2724,6 +3855,7 @@ mod integration_tests {
         let plan = HighPreparationPlan {
             plan_id,
             epoch: draft.epoch,
+            origin_probe_required: false,
             context_id: draft.context_id,
             reader_id: draft.reader_id,
             session_id: draft.session_id,
@@ -2749,7 +3881,12 @@ mod integration_tests {
             "the current buffer end has advanced beyond the admitted plan start"
         );
         assert_eq!(
-            plan_control_reason(&harness.state, &harness.state.hls_high_preparation, &plan),
+            plan_control_reason(
+                &harness.state,
+                &harness.state.hls_high_preparation,
+                &plan,
+                true
+            ),
             None,
             "healthy loaded-end advancement alone must not retire a useful fill"
         );
@@ -2765,19 +3902,34 @@ mod integration_tests {
 
         let unsafe_update = harness.update_context(&progressed, 2.0, 21.0, 1.0).await;
         assert_eq!(
-            plan_control_reason(&harness.state, &harness.state.hls_high_preparation, &plan),
+            plan_control_reason(
+                &harness.state,
+                &harness.state.hls_high_preparation,
+                &plan,
+                true
+            ),
             Some(HighPreparationDeferReason::InsufficientBuffer),
             "a fresh sample without the full wall-time protection must retire the plan"
         );
         let restored = harness.update_context(&unsafe_update, 2.0, 30.0, 1.0).await;
         assert_eq!(
-            plan_control_reason(&harness.state, &harness.state.hls_high_preparation, &plan),
+            plan_control_reason(
+                &harness.state,
+                &harness.state.hls_high_preparation,
+                &plan,
+                true
+            ),
             None,
             "restored safe continuous timing should keep the same future window useful"
         );
         let _seek = harness.update_context(&restored, 10.0, 30.0, 1.0).await;
         assert_eq!(
-            plan_control_reason(&harness.state, &harness.state.hls_high_preparation, &plan),
+            plan_control_reason(
+                &harness.state,
+                &harness.state.hls_high_preparation,
+                &plan,
+                true
+            ),
             Some(HighPreparationDeferReason::Seek),
             "a playhead jump beyond tolerance must retire the prior epoch"
         );
@@ -3019,6 +4171,77 @@ mod integration_tests {
             expected_bytes == cached_bytes,
             "retried cache bytes must match the origin"
         );
+    }
+}
+
+#[cfg(test)]
+mod full_history_tests {
+    use super::*;
+
+    fn deferred_plan() -> HighPreparationPlanObservation {
+        HighPreparationPlanObservation {
+            plan_id: 0,
+            context_id: None,
+            http_reader_id: None,
+            session_id: None,
+            session_generation: None,
+            target_variant_id: None,
+            window_start_seconds: None,
+            window_end_seconds: None,
+            initial_window_readable: None,
+            initial_inspection: None,
+            final_inspection: None,
+            selected_spans: Vec::new(),
+            outcome: HighPreparationPlanOutcome::Deferred,
+            defer_reason: None,
+            requested_resource_ranges: 0,
+            readable_resource_ranges: 0,
+            deferred_resource_ranges: 0,
+            window_readable: false,
+        }
+    }
+
+    #[test]
+    fn probe_toggle_history_retains_all_records_and_marks_overflow_without_eviction() {
+        let coordinator = HighPreparationCoordinator::new(false);
+        coordinator.enable_full_history_for_tests();
+        for _ in 0..=HIGH_PREPARATION_FULL_HISTORY_LIMIT {
+            coordinator.record_deferred(
+                deferred_plan(),
+                HighPreparationDeferReason::GlobalJobLimit,
+                Duration::ZERO,
+            );
+        }
+        let observation = coordinator.observation_for_tests();
+        assert_eq!(
+            observation.plan_history.len(),
+            HIGH_PREPARATION_FULL_HISTORY_LIMIT
+        );
+        assert_eq!(observation.plan_history.first().unwrap().plan_id, 1);
+        assert_eq!(
+            observation.plan_history.last().unwrap().plan_id,
+            HIGH_PREPARATION_FULL_HISTORY_LIMIT as u64
+        );
+        assert!(observation.plan_history_overflowed);
+    }
+
+    #[test]
+    fn legacy_history_keeps_its_existing_sixteen_record_behavior() {
+        let coordinator = HighPreparationCoordinator::default();
+        for _ in 0..=HIGH_PREPARATION_HISTORY_LIMIT {
+            coordinator.record_deferred(
+                deferred_plan(),
+                HighPreparationDeferReason::GlobalJobLimit,
+                Duration::ZERO,
+            );
+        }
+        let observation = coordinator.observation_for_tests();
+        assert_eq!(
+            observation.plan_history.len(),
+            HIGH_PREPARATION_HISTORY_LIMIT
+        );
+        assert_eq!(observation.plan_history.first().unwrap().plan_id, 2);
+        assert!(!observation.plan_history_overflowed);
     }
 }
 

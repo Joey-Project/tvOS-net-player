@@ -231,6 +231,81 @@ def recovery_measurement(
     }
 
 
+def probe_arm(arm_name: str, *, eligible: bool = False) -> dict[str, object]:
+    value = arm(arm_name, eligible=eligible)
+    value["probe_toggle"] = {
+        "preparation_enabled": True,
+        "probe_enabled": arm_name == "on",
+        "attempts": 0 if arm_name == "off" else 2,
+        "successful_samples": 0 if arm_name == "off" else 1,
+        "first_attempt_monotonic_seconds": None if arm_name == "off" else 1_005.0,
+        "first_successful_sample_monotonic_seconds": None if arm_name == "off" else 1_015.0,
+    }
+    retention = value["plan_history_retention"]
+    retention.update({
+        "internal_record_limit": runner.PROBE_PLAN_RECORDS,
+        "serialization_record_limit": runner.PROBE_PLAN_RECORDS,
+        "producer_history_limit": runner.PROBE_PLAN_RECORDS,
+    })
+    transfer_retention = value["transfer_event_retention"]
+    transfer_retention.update({
+        "origin_ring_limit": runner.PROBE_CAUSAL_EVENT_RING_LIMIT,
+        "player_ring_limit": runner.PROBE_CAUSAL_EVENT_RING_LIMIT,
+    })
+    plans = value["plans"]
+    def raw_observations(events: list[dict[str, object]]) -> list[dict[str, object]]:
+        observations = []
+        for event in events:
+            kind = next(
+                span["kind"]
+                for plan in plans
+                for span in plan["selected_spans"]
+                if span["resource_id"] == event["resource_id"]
+                and event["range_start"] < span["byte_range_end_exclusive"]
+                and span["byte_range_start"] < event["range_end_exclusive"]
+            )
+            observations.append({
+                "resource_id": event["resource_id"],
+                "kind": kind,
+                "range_start": event["range_start"],
+                "range_end_exclusive": event["range_end_exclusive"],
+                "status_code": event["status_code"],
+                "body_complete": event["body_complete"],
+                "bytes_observed": event["bytes_observed"],
+                "request_started_monotonic_seconds": event["request_started_monotonic_seconds"],
+                "completed_monotonic_seconds": event["completed_monotonic_seconds"],
+            })
+        return observations
+
+    value["full_range_observations"] = {
+        "origin": raw_observations(value["origin_range_transfers"]),
+        "player": raw_observations(value["player_range_transfers"]),
+    }
+    recent_plans = [{
+        "plan_id": plan["plan_id"],
+        "outcome": plan["outcome"],
+        "defer_reason": None,
+        "window_start_seconds": plan["window_start_seconds"],
+        "window_end_seconds": plan["window_end_seconds"],
+        "requested_resource_ranges": len(plan["selected_spans"]),
+        "readable_resource_ranges": len(plan["selected_spans"]),
+        "deferred_resource_ranges": 0,
+        "selected_span_count": len(plan["selected_spans"]),
+    } for plan in plans]
+    value["coordinator_diagnostics"] = {
+        "admitted_plans": len(plans),
+        "completed_plans": sum(plan["outcome"] == "Completed" for plan in plans),
+        "deferred_plans": sum(plan["outcome"] == "Deferred" for plan in plans),
+        "requested_resource_ranges": sum(plan["requested_resource_ranges"] for plan in recent_plans),
+        "readable_resource_ranges": sum(plan["readable_resource_ranges"] for plan in recent_plans),
+        "deferred_resource_ranges": sum(plan["deferred_resource_ranges"] for plan in recent_plans),
+        "recent_plans": recent_plans,
+        "projected_history_truncated": False,
+        "source_history_completeness": "complete",
+    }
+    return value
+
+
 class MediaHighPreparationRunnerTests(unittest.TestCase):
     def test_probe_preflight_requires_cleanup_verification_self_test_case(self) -> None:
         binary = Path("/stable/probe")
@@ -427,16 +502,27 @@ class MediaHighPreparationRunnerTests(unittest.TestCase):
                 contextlib.redirect_stderr(io.StringIO()),
             ):
                 patched_artifact_size = network._artifact_size
-                result = runner.run(enabled=True, artifact_root=artifact_root)
+                result = runner.run(
+                    enabled=True, artifact_root=artifact_root, origin_recovery_probe=True,
+                )
 
                 self.assertEqual(result, 1)
-                self.assertEqual(run_command.call_count, 1)
+                self.assertEqual(
+                    run_command.call_args.kwargs["env"]["LAN_MEDIA_HIGH_PREPARATION_MODE"],
+                    "origin_recovery_probe",
+                )
+                legacy_result = runner.run(enabled=True, artifact_root=artifact_root)
+                self.assertEqual(legacy_result, 1)
+                self.assertNotIn(
+                    "LAN_MEDIA_HIGH_PREPARATION_MODE", run_command.call_args.kwargs["env"],
+                )
+                self.assertEqual(run_command.call_count, 2)
                 self.assertIs(network._artifact_size, patched_artifact_size)
                 self.assertEqual(network.ARTIFACT_BYTES, 123_456)
                 self.assertIs(local_build.RUN, original_build_run)
 
             summaries = list(artifact_root.glob("runs/*/summary.json"))
-            self.assertEqual(len(summaries), 1)
+            self.assertEqual(len(summaries), 2)
             encoded_summary = summaries[0].read_bytes()
             summary = json.loads(encoded_summary)
             expected_message = (
@@ -456,6 +542,264 @@ class MediaHighPreparationRunnerTests(unittest.TestCase):
     def test_arm_contract_accepts_only_bound_continuous_muted_report(self) -> None:
         runner.validate_arm_report(arm("off"), expected_arm="off")
         runner.validate_arm_report(arm("on", eligible=True), expected_arm="on")
+
+    def test_legacy_serialization_limit_remains_one_with_sixteen_internal_records(self) -> None:
+        value = arm("off")
+        self.assertEqual(value["plan_history_retention"]["internal_record_limit"], 16)
+        self.assertEqual(value["plan_history_retention"]["serialization_record_limit"], 1)
+        value["plan_history_retention"]["serialization_record_limit"] = 16
+        with self.assertRaises(runner.HighPreparationError):
+            runner.validate_arm_report(value, expected_arm="off")
+
+    def test_origin_recovery_probe_contract_is_profile_scoped_and_bounded(self) -> None:
+        runner.validate_arm_report(
+            probe_arm("off", eligible=True), expected_arm="off", origin_recovery_probe=True,
+        )
+        runner.validate_arm_report(
+            probe_arm("on", eligible=True), expected_arm="on", origin_recovery_probe=True,
+        )
+        with self.assertRaises(runner.HighPreparationError):
+            runner.validate_arm_report(probe_arm("on"), expected_arm="on")
+
+        invalid_mutations = (
+            lambda toggle: toggle.update(preparation_enabled=False),
+            lambda toggle: toggle.update(probe_enabled=False),
+            lambda toggle: toggle.update(attempts=True),
+            lambda toggle: toggle.update(attempts=2**64),
+            lambda toggle: toggle.update(successful_samples=3),
+            lambda toggle: toggle.update(first_attempt_monotonic_seconds=float("nan")),
+            lambda toggle: toggle.update(first_successful_sample_monotonic_seconds=1_004.0),
+        )
+        for mutate in invalid_mutations:
+            value = probe_arm("on", eligible=True)
+            mutate(value["probe_toggle"])
+            with self.subTest(toggle=value["probe_toggle"]):
+                with self.assertRaises(runner.HighPreparationError):
+                    runner.validate_arm_report(value, expected_arm="on", origin_recovery_probe=True)
+
+    def test_probe_full_profile_retains_more_than_legacy_plan_and_event_limits(self) -> None:
+        value = probe_arm("on", eligible=True)
+        base_plan = value["plans"][0]
+        plans = []
+        recent = []
+        for index in range(38):
+            plan = copy.deepcopy(base_plan)
+            plan["plan_id"] = index + 1
+            if index > 0:
+                plan["outcome"] = "Deferred"
+                plan["window_readable"] = False
+                plan["selected_spans"] = []
+            plans.append(plan)
+            summary = copy.deepcopy(value["coordinator_diagnostics"]["recent_plans"][0])
+            summary["plan_id"] = index + 1
+            if index > 0:
+                summary.update({
+                    "outcome": "Deferred",
+                    "requested_resource_ranges": 1,
+                    "readable_resource_ranges": 0,
+                    "deferred_resource_ranges": 1,
+                    "selected_span_count": 0,
+                })
+            recent.append(summary)
+        value["plans"] = plans
+        value["plan_history_retention"].update({
+            "observed_matching_candidates": 38,
+            "internally_retained_records": 38,
+            "serialized_plan_records": 38,
+        })
+        coordinator = value["coordinator_diagnostics"]
+        coordinator.update({
+            "admitted_plans": 38,
+            "completed_plans": 1,
+            "deferred_plans": 37,
+            "requested_resource_ranges": 39,
+            "readable_resource_ranges": 2,
+            "deferred_resource_ranges": 37,
+            "recent_plans": recent,
+        })
+        self.assertEqual(sum(item["outcome"] == "Deferred" for item in recent), 37)
+
+        event = copy.deepcopy(value["full_range_observations"]["origin"][0])
+        origin = [copy.deepcopy(event) for _ in range(100)]
+        player_event = copy.deepcopy(value["full_range_observations"]["player"][0])
+        player = [copy.deepcopy(player_event) for _ in range(101)]
+        value["full_range_observations"] = {"origin": origin, "player": player}
+        value["transfer_event_retention"].update({
+            "origin_recovery_range_events_observed": len(origin),
+            "player_recovery_range_events_observed": len(player),
+        })
+        runner.validate_arm_report(value, expected_arm="on", origin_recovery_probe=True)
+
+    def test_probe_full_ranges_use_the_raw_event_report_schema(self) -> None:
+        value = probe_arm("on", eligible=True)
+        raw = value["full_range_observations"]["origin"][0]
+        self.assertEqual(set(raw), {
+            "resource_id", "kind", "range_start", "range_end_exclusive", "status_code",
+            "body_complete", "bytes_observed", "request_started_monotonic_seconds",
+            "completed_monotonic_seconds",
+        })
+        runner.validate_arm_report(value, expected_arm="on", origin_recovery_probe=True)
+
+    def test_probe_full_profile_rejects_partial_retention_reports(self) -> None:
+        mutations = (
+            lambda value: value["full_range_observations"].pop("player"),
+            lambda value: value["full_range_observations"]["origin"].clear(),
+            lambda value: value["full_range_observations"]["origin"][0].update(range_start=11),
+            lambda value: value["transfer_event_retention"].update(origin_recovery_range_events_observed=2),
+            lambda value: value["transfer_event_retention"].update(player_ring_truncated=True),
+            lambda value: value["plan_history_retention"].update(truncated=True),
+            lambda value: value["plan_history_retention"].update(observed_matching_candidates=2),
+            lambda value: value["coordinator_diagnostics"].update(source_history_completeness="unknown"),
+            lambda value: value["coordinator_diagnostics"].update(projected_history_truncated=True),
+        )
+        for index, mutate in enumerate(mutations):
+            value = probe_arm("on", eligible=True)
+            mutate(value)
+            with self.subTest(mutation=index):
+                with self.assertRaises(runner.HighPreparationError):
+                    runner.validate_arm_report(value, expected_arm="on", origin_recovery_probe=True)
+
+    def test_arm_report_read_is_capped_at_selected_profile_limit_plus_one(self) -> None:
+        class ReadProbe:
+            def __init__(self, payload: bytes) -> None:
+                self.payload = payload
+                self.requested: int | None = None
+
+            def __enter__(self) -> ReadProbe:
+                return self
+
+            def __exit__(self, *_args: object) -> None:
+                return None
+
+            def read(self, size: int) -> bytes:
+                self.requested = size
+                return self.payload[:size]
+
+        for is_probe, limit in ((False, runner.REPORT_BYTES), (True, runner.PROBE_REPORT_BYTES)):
+            stream = ReadProbe(b" " * (limit + 1))
+            with patch.object(Path, "open", return_value=stream):
+                with self.assertRaises(runner.HighPreparationError):
+                    runner._read_arm_report(Path("on.json"), origin_recovery_probe=is_probe)
+            self.assertEqual(stream.requested, limit + 1)
+
+    def test_origin_recovery_probe_missing_observations_are_inconclusive_not_speed_gates(self) -> None:
+        off = probe_arm("off", eligible=True)
+        on = probe_arm("on", eligible=True)
+        off["recovery_measurement"] = recovery_measurement(third_observed=1_300.0)
+        on["recovery_measurement"] = recovery_measurement(third_observed=1_500.0)
+        slower_on = runner.validate_comparison(off, on, origin_recovery_probe=True)
+        self.assertEqual(slower_on["comparison_status"], "eligible")
+        self.assertFalse(slower_on["recovery_measurements"]["latency"]["confirmed_earlier"])
+
+        on["probe_toggle"]["successful_samples"] = 0  # type: ignore[index]
+        on["probe_toggle"]["first_successful_sample_monotonic_seconds"] = None  # type: ignore[index]
+        on["status"] = "inconclusive"
+        comparison = runner.validate_comparison(off, on, origin_recovery_probe=True)
+        self.assertEqual(comparison["comparison_status"], "inconclusive")
+        self.assertFalse(comparison["recovery_measurements"]["latency"]["confirmed_earlier"])
+        self.assertTrue(
+            comparison["recovery_measurements"]["origin_recovery_probe_arms"]
+            ["mechanism_proof_is_not_displayed_speedup"]
+        )
+
+        missing_attempt_clock = probe_arm("on", eligible=True)
+        missing_attempt_clock["probe_toggle"]["first_attempt_monotonic_seconds"] = None  # type: ignore[index]
+        runner.validate_arm_report(
+            missing_attempt_clock, expected_arm="on", origin_recovery_probe=True,
+        )
+        self.assertEqual(
+            runner.validate_comparison(off, missing_attempt_clock, origin_recovery_probe=True)
+            ["comparison_status"],
+            "inconclusive",
+        )
+        missing_attempts = probe_arm("on", eligible=True)
+        missing_attempts["probe_toggle"]["attempts"] = 0  # type: ignore[index]
+        missing_attempts["probe_toggle"]["successful_samples"] = 0  # type: ignore[index]
+        missing_attempts["probe_toggle"]["first_attempt_monotonic_seconds"] = None  # type: ignore[index]
+        missing_attempts["probe_toggle"]["first_successful_sample_monotonic_seconds"] = None  # type: ignore[index]
+        missing_attempts["status"] = "inconclusive"
+        runner.validate_arm_report(missing_attempts, expected_arm="on", origin_recovery_probe=True)
+        self.assertEqual(
+            runner.validate_comparison(off, missing_attempts, origin_recovery_probe=True)
+            ["comparison_status"],
+            "inconclusive",
+        )
+
+    def test_probe_profile_accepts_eligible_on_with_no_qualified_sample_as_inconclusive(self) -> None:
+        on = probe_arm("on", eligible=True)
+        on["probe_toggle"]["successful_samples"] = 0  # type: ignore[index]
+        on["probe_toggle"]["first_successful_sample_monotonic_seconds"] = None  # type: ignore[index]
+        on["status"] = "inconclusive"
+        runner.validate_arm_report(on, expected_arm="on", origin_recovery_probe=True)
+        comparison = runner.validate_comparison(
+            probe_arm("off"), on, origin_recovery_probe=True,
+        )
+        self.assertEqual(comparison["arms"]["on"], "inconclusive")
+        self.assertEqual(comparison["comparison_status"], "inconclusive")
+
+    def test_origin_recovery_summary_projects_qualified_window_separately_from_probe_sample(self) -> None:
+        off, on = probe_arm("off"), probe_arm("on", eligible=True)
+        on["first_recovery_high_origin_request"] = {"monotonic_seconds": 1_005.0}
+        on["high_video_media_ingress_capture_status"] = "captured"
+        on["first_recovery_high_video_media_ingress"] = {
+            "request_observed_monotonic_seconds": 1_007.0,
+            "handler_status_code": 206,
+        }
+        on["first_recovery_high_decoded_monotonic_seconds"] = 1_050.0
+        on["recovery_measurement"] = recovery_measurement()
+        summary = runner.validate_comparison(off, on, origin_recovery_probe=True)
+        arm_summary = summary["recovery_measurements"]["origin_recovery_probe_arms"]["on"]
+        self.assertEqual(
+            arm_summary["first_high_lan_get_after_recovery"]["seconds_after_recovery"], 7.0,
+        )
+        self.assertEqual(arm_summary["first_high_lan_get_after_recovery"]["handler_status_code"], 206)
+        self.assertEqual(
+            arm_summary["first_high_origin_range_request_after_recovery"]["seconds_after_recovery"], 5.0,
+        )
+        self.assertEqual(
+            arm_summary["first_qualified_sample_after_recovery"]["seconds_after_recovery"], 15.0,
+        )
+        preparation = arm_summary["recovery_preparation"]
+        self.assertEqual(preparation["plan_admitted_sample_monotonic_seconds"], 11.0)
+        self.assertEqual(
+            preparation["plan_admitted_sample_after_recovery"]["seconds_after_recovery"], -989.0,
+        )
+        self.assertEqual(preparation["terminal_observed_monotonic_seconds"], 14.0)
+        self.assertTrue(preparation["initial_missing_to_final_readable"])
+        self.assertFalse(preparation["initial_window_readable"])
+        self.assertTrue(preparation["window_readable"])
+        self.assertEqual(preparation["window_start_media_seconds"], 10.0)
+        self.assertFalse(preparation["window_covers_first_high_sample"])
+        self.assertEqual(
+            arm_summary["probe_toggle"]["first_successful_sample_monotonic_seconds"], 1_015.0,
+        )
+        self.assertEqual(
+            arm_summary["first_high_decoded_after_recovery"]["seconds_after_recovery"], 50.0,
+        )
+        on["first_recovery_high_video_media_ingress"]["handler_status_code"] = None  # type: ignore[index]
+        arrival = runner._project_origin_recovery_arm(on)["first_high_lan_get_after_recovery"]
+        self.assertEqual(arrival, {"status": "available", "seconds_after_recovery": 7.0})
+
+    def test_origin_request_does_not_substitute_for_missing_lan_ingress(self) -> None:
+        off, on = probe_arm("off"), probe_arm("on", eligible=True)
+        on["first_recovery_high_origin_request"] = {"monotonic_seconds": 1_005.0}
+        on["recovery_measurement"] = recovery_measurement()
+        summary = runner.validate_comparison(off, on, origin_recovery_probe=True)
+        arm_summary = summary["recovery_measurements"]["origin_recovery_probe_arms"]["on"]
+        self.assertEqual(
+            arm_summary["first_high_lan_get_after_recovery"]["status"], "unavailable",
+        )
+        self.assertEqual(
+            arm_summary["first_high_origin_range_request_after_recovery"]["seconds_after_recovery"], 5.0,
+        )
+
+    def test_recovery_sample_media_window_end_is_exclusive(self) -> None:
+        off, on = probe_arm("off"), probe_arm("on", eligible=True)
+        on["recovery_measurement"] = recovery_measurement()
+        on["recovery_measurement"]["high_samples"][0]["display_time_seconds"] = 30.0  # type: ignore[index]
+        summary = runner.validate_comparison(off, on, origin_recovery_probe=True)
+        arm_summary = summary["recovery_measurements"]["origin_recovery_probe_arms"]["on"]
+        self.assertFalse(arm_summary["recovery_preparation"]["window_covers_first_high_sample"])
 
     def test_optional_coordinator_diagnostics_are_bounded_and_do_not_change_eligibility(self) -> None:
         value = arm("on")

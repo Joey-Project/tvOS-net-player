@@ -828,7 +828,8 @@ impl AppState {
         let hls_network_policy = HlsNetworkPolicy::default();
         let hls_playback_contexts = HlsPlaybackContextStore::default();
         let hls_playback_progress = HlsPlaybackProgressTracker::default();
-        let hls_high_preparation = HighPreparationCoordinator::default();
+        let hls_high_preparation =
+            HighPreparationCoordinator::new(options.hls_origin_recovery_probe_enabled);
         let hls_finalizer_restore_sessions = if persistence_pending_hls_sessions.is_empty() {
             restored_hls_sessions
         } else {

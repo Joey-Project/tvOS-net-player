@@ -93,6 +93,11 @@ const HLS_PLAYBACK_PREPARATION_MAX_LOGICAL_BYTES: u64 = 8 * 1024 * 1024;
 const HLS_PLAYBACK_PREPARATION_MAX_SPAN_BYTES: u64 = 16 * 1024 * 1024;
 const HLS_PLAYBACK_PREPARATION_MAX_ATTEMPTS: usize = 128;
 const HLS_PLAYBACK_PREPARATION_MAX_REQUESTS: usize = 128;
+const HLS_PLAYBACK_SAMPLE_DEADLINE: Duration = Duration::from_secs(3);
+const HLS_PLAYBACK_SAMPLE_MAX_LOGICAL_RANGE_BYTES: u64 = 32 * 1024;
+const HLS_PLAYBACK_SAMPLE_MAX_ATTEMPTED_SPAN_BYTES: u64 = 256 * 1024;
+const HLS_PLAYBACK_SAMPLE_MAX_ATTEMPTS: usize = 4;
+const HLS_PLAYBACK_SAMPLE_MAX_REQUESTS: usize = 2;
 const MAX_PLAYBACK_SIDX_MAPS: usize = 64;
 const MAX_PLAYBACK_SIDX_MAP_BYTES: usize = 16 * 1024 * 1024;
 static ETAG_MISMATCH_DIAGNOSTIC_USED: AtomicBool = AtomicBool::new(false);
@@ -135,19 +140,29 @@ tokio::task_local! {
     static HLS_PLAYBACK_PREPARATION_BUDGET: Arc<PlaybackPreparationBudget>;
 }
 
-#[derive(Default)]
 struct PlaybackPreparationBudget {
     state: Mutex<PlaybackPreparationBudgetState>,
+    max_attempted_span_bytes: u64,
+    max_attempts: usize,
 }
 
 #[derive(Default)]
 struct PlaybackPreparationBudgetState {
+    // Expanded origin Range bytes charged before sends, not received body bytes.
     attempted_span_bytes: u64,
     attempts: usize,
     exceeded: bool,
 }
 
 impl PlaybackPreparationBudget {
+    fn new(max_attempted_span_bytes: u64, max_attempts: usize) -> Self {
+        Self {
+            state: Mutex::new(PlaybackPreparationBudgetState::default()),
+            max_attempted_span_bytes,
+            max_attempts,
+        }
+    }
+
     fn charge_attempt(&self, span_bytes: u64) -> bool {
         let mut state = self
             .state
@@ -157,8 +172,8 @@ impl PlaybackPreparationBudget {
             state.exceeded = true;
             return false;
         };
-        if state.attempts >= HLS_PLAYBACK_PREPARATION_MAX_ATTEMPTS
-            || attempted_span_bytes > HLS_PLAYBACK_PREPARATION_MAX_SPAN_BYTES
+        if state.attempts >= self.max_attempts
+            || attempted_span_bytes > self.max_attempted_span_bytes
         {
             state.exceeded = true;
             return false;
@@ -173,6 +188,15 @@ impl PlaybackPreparationBudget {
             .lock()
             .expect("playback preparation budget lock should not be poisoned")
             .exceeded
+    }
+}
+
+impl Default for PlaybackPreparationBudget {
+    fn default() -> Self {
+        Self::new(
+            HLS_PLAYBACK_PREPARATION_MAX_SPAN_BYTES,
+            HLS_PLAYBACK_PREPARATION_MAX_ATTEMPTS,
+        )
     }
 }
 
@@ -787,7 +811,83 @@ impl HlsCacheStore {
         if tokio::time::Instant::now() >= deadline {
             return Err(PlaybackPreparationError::DeadlineExceeded);
         }
-        let budget = Arc::new(PlaybackPreparationBudget::default());
+        self.execute_playback_preparation_batch(
+            client,
+            batch,
+            control,
+            Arc::new(PlaybackPreparationBudget::default()),
+            deadline,
+        )
+        .await
+    }
+
+    /// Samples up to two 32 KiB ranges under a 256 KiB attempted expanded origin-Range cap.
+    /// The byte cap charges requested spans before each send, including retries and revalidation;
+    /// it does not measure response-body bytes.
+    pub(crate) async fn sample_playback_preparation<F>(
+        &self,
+        client: &reqwest::Client,
+        batch: PlaybackPreparationBatch<'_>,
+        control: &F,
+    ) -> Result<Vec<HlsReadyRange>, PlaybackPreparationError>
+    where
+        F: Fn() -> HlsCacheFillControl + Send + Sync,
+    {
+        let deadline = tokio::time::Instant::now() + HLS_PLAYBACK_SAMPLE_DEADLINE;
+        self.validate_sample_playback_preparation_batch(&batch)?;
+        if tokio::time::Instant::now() >= deadline {
+            return Err(PlaybackPreparationError::DeadlineExceeded);
+        }
+        self.execute_playback_preparation_batch(
+            client,
+            batch,
+            control,
+            Arc::new(PlaybackPreparationBudget::new(
+                HLS_PLAYBACK_SAMPLE_MAX_ATTEMPTED_SPAN_BYTES,
+                HLS_PLAYBACK_SAMPLE_MAX_ATTEMPTS,
+            )),
+            deadline,
+        )
+        .await
+    }
+
+    fn validate_sample_playback_preparation_batch(
+        &self,
+        batch: &PlaybackPreparationBatch<'_>,
+    ) -> Result<(), PlaybackPreparationError> {
+        if batch.requests.is_empty() || batch.requests.len() > HLS_PLAYBACK_SAMPLE_MAX_REQUESTS {
+            return Err(PlaybackPreparationError::LimitsExceeded);
+        }
+        for request in batch.requests {
+            if request.requested.start >= request.requested.end {
+                return Err(PlaybackPreparationError::Range(
+                    HlsRangeError::InvalidResponse(
+                        "requested HLS preparation range is empty or reversed".to_owned(),
+                    ),
+                ));
+            }
+            if request.requested.end - request.requested.start
+                > HLS_PLAYBACK_SAMPLE_MAX_LOGICAL_RANGE_BYTES
+            {
+                return Err(PlaybackPreparationError::LimitsExceeded);
+            }
+            self.range_resource_key(batch.session_id, request.resource)
+                .map_err(PlaybackPreparationError::Range)?;
+        }
+        Ok(())
+    }
+
+    async fn execute_playback_preparation_batch<F>(
+        &self,
+        client: &reqwest::Client,
+        batch: PlaybackPreparationBatch<'_>,
+        control: &F,
+        budget: Arc<PlaybackPreparationBudget>,
+        deadline: tokio::time::Instant,
+    ) -> Result<Vec<HlsReadyRange>, PlaybackPreparationError>
+    where
+        F: Fn() -> HlsCacheFillControl + Send + Sync,
+    {
         let operation = HLS_PLAYBACK_PREPARATION_BUDGET.scope(Arc::clone(&budget), async {
             let _batch_activity = self.range_cache.enter_preparation_batch(batch.session_id)?;
             let mut results = Vec::with_capacity(batch.requests.len());
@@ -21283,6 +21383,64 @@ done
     }
 
     #[tokio::test]
+    async fn sample_playback_preparation_rejects_oversized_logical_ranges_before_activity() {
+        let temp = TempDir::new().expect("temp dir should be created");
+        let store = temp_store(&temp);
+        let mut session = sample_session(
+            "sample-preparation-logical-limit",
+            "http://127.0.0.1:1/video.m4s",
+        );
+        session.variant.video.request.size = Some(1024 * 1024);
+        let requests = [PlaybackPreparationRequest {
+            resource: &session.variant.video,
+            requested: 0..HLS_PLAYBACK_SAMPLE_MAX_LOGICAL_RANGE_BYTES + 1,
+        }];
+
+        let error = store
+            .sample_playback_preparation(
+                &reqwest::Client::new(),
+                PlaybackPreparationBatch {
+                    session_id: &session.id,
+                    requests: &requests,
+                },
+                &|| HlsCacheFillControl::Continue,
+            )
+            .await
+            .expect_err("sample logical range should be capped at 32 KiB");
+
+        assert!(matches!(error, PlaybackPreparationError::LimitsExceeded));
+        assert_eq!((0, 0), store.range_activity_counts());
+
+        let requests = [
+            PlaybackPreparationRequest {
+                resource: &session.variant.video,
+                requested: 0..1024,
+            },
+            PlaybackPreparationRequest {
+                resource: &session.variant.video,
+                requested: 2048..3072,
+            },
+            PlaybackPreparationRequest {
+                resource: &session.variant.video,
+                requested: 4096..5120,
+            },
+        ];
+        let error = store
+            .sample_playback_preparation(
+                &reqwest::Client::new(),
+                PlaybackPreparationBatch {
+                    session_id: &session.id,
+                    requests: &requests,
+                },
+                &|| HlsCacheFillControl::Continue,
+            )
+            .await
+            .expect_err("sample should accept at most two logical subranges");
+        assert!(matches!(error, PlaybackPreparationError::LimitsExceeded));
+        assert_eq!((0, 0), store.range_activity_counts());
+    }
+
+    #[tokio::test]
     async fn playback_preparation_preserves_cancel_removal_and_quota_errors() {
         let temp = TempDir::new().expect("temp dir should be created");
         let mut session = sample_session("preparation-errors", "http://127.0.0.1:1/video.m4s");
@@ -21362,6 +21520,28 @@ done
         }
         assert!(!budget.charge_attempt(1));
         assert!(budget.exceeded());
+    }
+
+    #[test]
+    fn sample_playback_preparation_byte_and_attempt_limits_are_independent() {
+        let byte_limited = PlaybackPreparationBudget::new(
+            HLS_PLAYBACK_SAMPLE_MAX_ATTEMPTED_SPAN_BYTES,
+            HLS_PLAYBACK_SAMPLE_MAX_ATTEMPTS,
+        );
+        assert!(byte_limited.charge_attempt(HLS_PLAYBACK_SAMPLE_MAX_ATTEMPTED_SPAN_BYTES / 2));
+        assert!(byte_limited.charge_attempt(HLS_PLAYBACK_SAMPLE_MAX_ATTEMPTED_SPAN_BYTES / 2));
+        assert!(!byte_limited.charge_attempt(1));
+        assert!(byte_limited.exceeded());
+
+        let attempt_limited = PlaybackPreparationBudget::new(
+            HLS_PLAYBACK_SAMPLE_MAX_ATTEMPTED_SPAN_BYTES,
+            HLS_PLAYBACK_SAMPLE_MAX_ATTEMPTS,
+        );
+        for _ in 0..HLS_PLAYBACK_SAMPLE_MAX_ATTEMPTS {
+            assert!(attempt_limited.charge_attempt(1));
+        }
+        assert!(!attempt_limited.charge_attempt(1));
+        assert!(attempt_limited.exceeded());
     }
 
     fn persist_complete_readiness_resource(

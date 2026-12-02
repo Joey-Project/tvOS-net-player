@@ -1361,6 +1361,26 @@ fn create_app_state(
     transcoding_enabled: bool,
     cache_limit_bytes: u64,
 ) -> Result<AppState, String> {
+    create_app_state_with_origin_recovery_probe(
+        temporary_root,
+        directories,
+        media_address,
+        ffmpeg,
+        transcoding_enabled,
+        cache_limit_bytes,
+        false,
+    )
+}
+
+fn create_app_state_with_origin_recovery_probe(
+    temporary_root: &Path,
+    directories: CaseDirectories,
+    media_address: SocketAddr,
+    ffmpeg: &Path,
+    transcoding_enabled: bool,
+    cache_limit_bytes: u64,
+    origin_recovery_probe_enabled: bool,
+) -> Result<AppState, String> {
     let credentials_path = directories.credentials.join("credentials.json");
     let options = CacheServerOptions {
         root_path: directories.library,
@@ -1376,6 +1396,7 @@ fn create_app_state(
         bbdown_credential_path: Some(credentials_path),
         bbdown_credential_profile: None,
         hls_cache_max_bytes: cache_limit_bytes,
+        hls_origin_recovery_probe_enabled: origin_recovery_probe_enabled,
         bbdown_cdn_probe: false,
         bbdown_cdn_parallelism: 1,
         ..CacheServerOptions::default()
@@ -3723,7 +3744,7 @@ fn required_clock_bound(value: Option<f64>, error: &str) -> Result<f64, String> 
         .ok_or_else(|| error.to_owned())
 }
 
-fn monotonic_clock_seconds() -> Result<f64, String> {
+pub(crate) fn monotonic_clock_seconds() -> Result<f64, String> {
     let mut timestamp = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,

@@ -27,14 +27,18 @@ FIXTURE_GENERATION_TIMEOUT_SECONDS = 240
 ARTIFACT_BYTES = 32 * 1024 * 1024
 COMMAND_LOG_BYTES = 8 * 1024 * 1024
 REPORT_BYTES = 64 * 1024
+PROBE_REPORT_BYTES = 8 * 1024 * 1024
 SUMMARY_BYTES = 16 * 1024
 OUTPUT_RESERVE_BYTES = SUMMARY_BYTES + 2 * REPORT_BYTES + 4 * 1024
+PROBE_OUTPUT_RESERVE_BYTES = SUMMARY_BYTES + 2 * PROBE_REPORT_BYTES + 4 * 1024
 MAX_ARTIFACT_ENTRIES = 256
 MAX_PLAN_RECORDS = 16
 MAX_SERIALIZED_PLAN_RECORDS = 1
+PROBE_PLAN_RECORDS = 1024
 MAX_SELECTED_SPANS = 4
 MAX_COORDINATOR_DIAGNOSTIC_PLANS = 16
 CAUSAL_EVENT_RING_LIMIT = 96
+PROBE_CAUSAL_EVENT_RING_LIMIT = 8192
 COORDINATOR_PLAN_OUTCOMES = {"Admitted", "Completed", "Deferred", "Cancelled", "Failed"}
 COORDINATOR_DEFER_REASONS = {
     "Disabled", "InvalidReader", "NoCurrentContext", "SessionUnavailable",
@@ -59,6 +63,10 @@ NEWLY_READABLE_SEMANTICS = "one_byte_lower_bound_per_exact_range_none_to_full_so
 RECOVERY_MEASUREMENT_NOTE = (
     "Coarse sampled playback cannot exclude brief stalls or a black screen."
 )
+PROBE_TOGGLE_FIELDS = {
+    "preparation_enabled", "probe_enabled", "attempts", "successful_samples",
+    "first_attempt_monotonic_seconds", "first_successful_sample_monotonic_seconds",
+}
 
 
 class HighPreparationError(RuntimeError):
@@ -277,11 +285,13 @@ def _load_network_runner() -> Any:
 def _build_and_run_locked(
     *, config_file: Path | None, logs: Path, artifact_dir: Path, reports: Path,
     env: dict[str, str], started: float, total_deadline: float,
+    origin_recovery_probe: bool = False,
 ) -> tuple[Path, Path, dict[str, str], float]:
     local_build = _load_module("media_high_preparation_local_build", ROOT / "scripts" / "local_build.py")
     network = _load_network_runner()
     config = local_build.load_config(config_file)
     compile_deadline = min(started + COMPILE_BUDGET_SECONDS, total_deadline - RUNTIME_BUDGET_SECONDS - FINALIZE_BUDGET_SECONDS)
+    output_reserve_bytes = PROBE_OUTPUT_RESERVE_BYTES if origin_recovery_probe else OUTPUT_RESERVE_BYTES
     build_started = time.monotonic()
     invocation = 0
     original_run = local_build.RUN
@@ -292,7 +302,7 @@ def _build_and_run_locked(
         timeout_seconds = compile_deadline - time.monotonic()
         if timeout_seconds <= 0:
             raise local_build.BuildError("high-preparation build exceeded its 25-minute compile budget")
-        available = ARTIFACT_BYTES - OUTPUT_RESERVE_BYTES - network._artifact_size(artifact_dir)
+        available = ARTIFACT_BYTES - output_reserve_bytes - network._artifact_size(artifact_dir)
         limit = min(COMMAND_LOG_BYTES, available)
         if limit <= 0:
             raise local_build.BuildError("high-preparation artifact budget is exhausted")
@@ -330,6 +340,8 @@ def _build_and_run_locked(
             test_env["LAN_MEDIA_ACCEPTANCE_PROBE_BINARY"] = str(probe)
             test_env["LAN_MEDIA_HIGH_PREPARATION_ARTIFACTS"] = str(reports)
             test_env["LAN_MEDIA_HIGH_PREPARATION_SYSTEM_MUTED"] = "verified"
+            if origin_recovery_probe:
+                test_env["LAN_MEDIA_HIGH_PREPARATION_MODE"] = "origin_recovery_probe"
             argv = [
                 str(test_binary), TEST_NAME, "--exact", "--ignored", "--nocapture",
                 "--test-threads=1", "--color=never",
@@ -349,7 +361,7 @@ def _build_and_run_locked(
                 return size
 
             network._artifact_size = bounded_artifact_size
-            network.ARTIFACT_BYTES = min(previous_artifact_limit, ARTIFACT_BYTES - OUTPUT_RESERVE_BYTES)
+            network.ARTIFACT_BYTES = min(previous_artifact_limit, ARTIFACT_BYTES - output_reserve_bytes)
             try:
                 try:
                     code = network._run_command(
@@ -413,22 +425,50 @@ def mute_and_verify_system_audio(*, logs: Path, env: dict[str, str], deadline: f
             raise HighPreparationError("System audio mute could not be set and verified.")
 
 
-def _read_arm_report(path: Path) -> dict[str, Any]:
+def _read_arm_report(path: Path, *, origin_recovery_probe: bool = False) -> dict[str, Any]:
+    report_limit = PROBE_REPORT_BYTES if origin_recovery_probe else REPORT_BYTES
     try:
-        raw = path.read_bytes()
+        with path.open("rb") as stream:
+            raw = stream.read(report_limit + 1)
     except OSError as error:
         raise HighPreparationError(f"Missing bounded arm report: {path.name}") from error
-    if len(raw) > REPORT_BYTES:
-        raise HighPreparationError(f"Arm report exceeded {REPORT_BYTES} bytes: {path.name}")
+    if len(raw) > report_limit:
+        raise HighPreparationError(f"Arm report exceeded {report_limit} bytes: {path.name}")
     try:
         value = json.loads(raw)
     except (UnicodeDecodeError, json.JSONDecodeError) as error:
         raise HighPreparationError(f"Arm report was not valid JSON: {path.name}") from error
-    validate_arm_report(value, expected_arm=path.stem)
+    validate_arm_report(value, expected_arm=path.stem, origin_recovery_probe=origin_recovery_probe)
     return value
 
 
-def validate_arm_report(value: Any, *, expected_arm: str) -> None:
+def _validate_probe_toggle(value: Any, *, expected_arm: str) -> dict[str, Any]:
+    if not isinstance(value, dict) or set(value) != PROBE_TOGGLE_FIELDS:
+        raise HighPreparationError("Origin-recovery probe toggle report is malformed.")
+    if value.get("preparation_enabled") is not True or value.get("probe_enabled") is not (expected_arm == "on"):
+        raise HighPreparationError("Origin-recovery probe toggle identity is invalid.")
+    for key in ("attempts", "successful_samples"):
+        count = value.get(key)
+        if type(count) is not int or not 0 <= count <= (2**64 - 1):
+            raise HighPreparationError("Origin-recovery probe counters are outside their unsigned bounds.")
+    if value["successful_samples"] > value["attempts"]:
+        raise HighPreparationError("Origin-recovery verified samples exceed attempts.")
+    attempt_time = value.get("first_attempt_monotonic_seconds")
+    success_time = value.get("first_successful_sample_monotonic_seconds")
+    for timestamp in (attempt_time, success_time):
+        if timestamp is not None and not _finite_number(timestamp, positive=True):
+            raise HighPreparationError("Origin-recovery probe clock is invalid.")
+    if (value["attempts"] == 0 and attempt_time is not None) \
+        or (value["successful_samples"] == 0 and success_time is not None):
+        raise HighPreparationError("Origin-recovery counters and first-event clocks disagree.")
+    if attempt_time is not None and success_time is not None and success_time < attempt_time:
+        raise HighPreparationError("Origin-recovery probe clocks are out of order.")
+    if expected_arm == "off" and (value["attempts"] != 0 or value["successful_samples"] != 0):
+        raise HighPreparationError("OFF must not attempt or verify origin-recovery samples.")
+    return value
+
+
+def validate_arm_report(value: Any, *, expected_arm: str, origin_recovery_probe: bool = False) -> None:
     if not isinstance(value, dict) or value.get("schema_version") != 1:
         raise HighPreparationError("Arm report schema is invalid.")
     if expected_arm not in ARM_REPORTS or value.get("arm") != expected_arm:
@@ -439,7 +479,8 @@ def validate_arm_report(value: Any, *, expected_arm: str) -> None:
         raise HighPreparationError("Arm report status is invalid.")
     if expected_arm == "off" and value.get("status") != "complete":
         raise HighPreparationError("OFF must complete its full automatic native phase.")
-    if expected_arm == "on" and value["eligible"] != (value.get("status") == "complete"):
+    if expected_arm == "on" and not origin_recovery_probe \
+        and value["eligible"] != (value.get("status") == "complete"):
         raise HighPreparationError("ON eligibility and explicit inconclusive status disagree.")
     if value.get("fixture_is_fresh") is not True or value.get("cache_is_fresh") is not True:
         raise HighPreparationError("Each arm must use an independent fresh fixture and cache.")
@@ -468,6 +509,13 @@ def validate_arm_report(value: Any, *, expected_arm: str) -> None:
         raise HighPreparationError("Arm report did not verify mute and default automatic buffering.")
     if native.get("system_audio_mute_verified") is not True:
         raise HighPreparationError("Arm report did not bind playback to verified system mute.")
+    if origin_recovery_probe:
+        toggle = _validate_probe_toggle(value.get("probe_toggle"), expected_arm=expected_arm)
+        if expected_arm == "on" and (value["eligible"] and toggle["successful_samples"] > 0) \
+            != (value.get("status") == "complete"):
+            raise HighPreparationError("ON probe-profile eligibility, samples, and status disagree.")
+    elif "probe_toggle" in value:
+        raise HighPreparationError("Origin-recovery probe evidence is outside its explicit profile.")
     if any(native.get(key) != expected for key, expected in (
         ("seek_count", 0), ("rate_change_count", 0), ("item_replacement_count", 0), ("buffer_cap_set", False),
     )):
@@ -478,7 +526,8 @@ def validate_arm_report(value: Any, *, expected_arm: str) -> None:
         or decode_censored != (not decoded and value["eligible"] is True):
         raise HighPreparationError("Decode censoring is permitted only with otherwise eligible preparation.")
     plans = value.get("plans")
-    if not isinstance(plans, list) or len(plans) > MAX_SERIALIZED_PLAN_RECORDS:
+    plan_limit = PROBE_PLAN_RECORDS if origin_recovery_probe else MAX_SERIALIZED_PLAN_RECORDS
+    if not isinstance(plans, list) or len(plans) > plan_limit:
         raise HighPreparationError("Plan evidence is missing or exceeds its record bound.")
     for plan in plans:
         if not isinstance(plan, dict) or not isinstance(plan.get("selected_spans"), list) or len(plan["selected_spans"]) > MAX_SELECTED_SPANS:
@@ -497,17 +546,36 @@ def validate_arm_report(value: Any, *, expected_arm: str) -> None:
         raise HighPreparationError("Plan history retention metadata is missing or malformed.")
     if plan_retention["observed_matching_candidates"] < plan_retention["internally_retained_records"] \
         or plan_retention["internally_retained_records"] > plan_retention["internal_record_limit"] \
-        or plan_retention["internal_record_limit"] != MAX_PLAN_RECORDS \
+        or plan_retention["internal_record_limit"] != (PROBE_PLAN_RECORDS if origin_recovery_probe else MAX_PLAN_RECORDS) \
         or plan_retention["serialized_plan_records"] != len(plans) \
-        or plan_retention["serialization_record_limit"] != MAX_SERIALIZED_PLAN_RECORDS \
-        or plan_retention["producer_history_limit"] != MAX_PLAN_RECORDS:
+        or plan_retention["serialization_record_limit"] != plan_limit \
+        or plan_retention["producer_history_limit"] != (PROBE_PLAN_RECORDS if origin_recovery_probe else MAX_PLAN_RECORDS):
         raise HighPreparationError("Plan history retention counts do not match retained evidence.")
+    if origin_recovery_probe and (
+        plan_retention["observed_matching_candidates"] != plan_retention["internally_retained_records"]
+        or plan_retention["internally_retained_records"] != len(plans)
+        or plan_retention["truncated"]
+    ):
+        raise HighPreparationError("Full probe plan history is incomplete or truncated.")
     if value["eligible"] and plan_retention["truncated"]:
         raise HighPreparationError("Truncated matching plan history cannot establish eligibility.")
     for key in ("origin_range_transfers", "player_range_transfers"):
         events = value.get(key)
         if not isinstance(events, list) or len(events) > MAX_SELECTED_SPANS:
             raise HighPreparationError(f"Arm report {key} is missing or exceeds its record bound.")
+    full_ranges = value.get("full_range_observations")
+    if origin_recovery_probe:
+        if not isinstance(full_ranges, dict) or set(full_ranges) != {"origin", "player"}:
+            raise HighPreparationError("Full probe range observations are missing or malformed.")
+        for name in ("origin", "player"):
+            observations = full_ranges[name]
+            if not isinstance(observations, list) or len(observations) > PROBE_CAUSAL_EVENT_RING_LIMIT:
+                raise HighPreparationError(f"Full {name} range observations exceed their retention bound.")
+            for event in observations:
+                if not _valid_raw_range_observation(event):
+                    raise HighPreparationError(f"Full {name} range observation is malformed.")
+    elif "full_range_observations" in value:
+        raise HighPreparationError("Full range observations are outside their explicit profile.")
     transfer_retention = value.get("transfer_event_retention")
     if not isinstance(transfer_retention, dict):
         raise HighPreparationError("Transfer event retention metadata is missing.")
@@ -520,10 +588,17 @@ def validate_arm_report(value: Any, *, expected_arm: str) -> None:
         if any(type(transfer_retention.get(field)) is not int for field in fields) \
             or type(transfer_retention.get(f"{name}_ring_truncated")) is not bool:
             raise HighPreparationError(f"{name.title()} transfer retention metadata is malformed.")
+        ring_limit = PROBE_CAUSAL_EVENT_RING_LIMIT if origin_recovery_probe else CAUSAL_EVENT_RING_LIMIT
         if transfer_retention[fields[0]] < transfer_retention[fields[1]] \
             or transfer_retention[fields[1]] != len(events) \
-            or transfer_retention[fields[2]] != CAUSAL_EVENT_RING_LIMIT:
+            or transfer_retention[fields[2]] != ring_limit:
             raise HighPreparationError(f"{name.title()} transfer retention counts do not match bounded witnesses.")
+        if origin_recovery_probe:
+            observations = full_ranges[name]
+            if transfer_retention[fields[0]] != len(observations) \
+                or transfer_retention[f"{name}_ring_truncated"] \
+                or any(not _selected_event_matches_raw_observation(event, observations, value) for event in events):
+                raise HighPreparationError(f"Full {name} range history is incomplete or truncated.")
     first_body = value.get("first_recovery_high_completed_source_body")
     if first_body is not None:
         if not isinstance(first_body, dict):
@@ -555,7 +630,7 @@ def validate_arm_report(value: Any, *, expected_arm: str) -> None:
     if "downloaded_bytes" in logical or "origin_attempts" in logical:
         raise HighPreparationError("Logical coordinator counters were mislabeled as transfer evidence.")
     coordinator = value.get("coordinator_diagnostics")
-    if "coordinator_diagnostics" in value:
+    if "coordinator_diagnostics" in value or origin_recovery_probe:
         expected_coordinator_keys = {
             "admitted_plans", "completed_plans", "deferred_plans", "requested_resource_ranges",
             "readable_resource_ranges", "deferred_resource_ranges", "recent_plans",
@@ -570,7 +645,8 @@ def validate_arm_report(value: Any, *, expected_arm: str) -> None:
             if type(coordinator.get(key)) is not int or not 0 <= coordinator[key] <= (2**64 - 1):
                 raise HighPreparationError("Coordinator diagnostic counters are outside their unsigned bounds.")
         recent = coordinator.get("recent_plans")
-        if not isinstance(recent, list) or len(recent) > MAX_COORDINATOR_DIAGNOSTIC_PLANS:
+        coordinator_plan_limit = PROBE_PLAN_RECORDS if origin_recovery_probe else MAX_COORDINATOR_DIAGNOSTIC_PLANS
+        if not isinstance(recent, list) or len(recent) > coordinator_plan_limit:
             raise HighPreparationError("Coordinator plan summaries exceed their retention bound.")
         required_plan_keys = {
             "plan_id", "outcome", "defer_reason", "window_start_seconds", "window_end_seconds",
@@ -607,7 +683,11 @@ def validate_arm_report(value: Any, *, expected_arm: str) -> None:
                     raise HighPreparationError("Coordinator plan range count is outside its unsigned bound.")
             if type(plan.get("selected_span_count")) is not int or not 0 <= plan["selected_span_count"] <= 1024:
                 raise HighPreparationError("Coordinator selected-span count exceeds its bound.")
-        if type(coordinator.get("projected_history_truncated")) is not bool \
+        if origin_recovery_probe:
+            if coordinator.get("projected_history_truncated") is not False \
+                or coordinator.get("source_history_completeness") != "complete":
+                raise HighPreparationError("Full coordinator history is incomplete or truncated.")
+        elif type(coordinator.get("projected_history_truncated")) is not bool \
             or coordinator.get("source_history_completeness") != "unknown":
             raise HighPreparationError("Coordinator history completeness metadata is invalid.")
     attribution = value.get("attribution")
@@ -692,6 +772,60 @@ def _is_uuid4(value: str) -> bool:
     except (ValueError, AttributeError):
         return False
     return str(parsed) == value and parsed.version == 4
+
+
+def _valid_raw_range_observation(event: Any) -> bool:
+    expected = {
+        "resource_id", "kind", "range_start", "range_end_exclusive", "status_code", "body_complete",
+        "bytes_observed", "request_started_monotonic_seconds", "completed_monotonic_seconds",
+    }
+    if not isinstance(event, dict) or set(event) != expected:
+        return False
+    if type(event.get("resource_id")) is not str or not event["resource_id"] \
+        or event.get("kind") not in ("Video", "Audio"):
+        return False
+    start, end = event.get("range_start"), event.get("range_end_exclusive")
+    status = event.get("status_code")
+    if not all(type(number) is int and 0 <= number <= (2**64 - 1) for number in (start, end)) \
+        or end <= start or type(status) is not int or not 0 <= status <= (2**16 - 1):
+        return False
+    if event.get("body_complete") is not None and type(event["body_complete"]) is not bool:
+        return False
+    observed = event.get("bytes_observed")
+    if observed is not None and (type(observed) is not int or not 0 <= observed <= (2**64 - 1)):
+        return False
+    started, completed = event.get("request_started_monotonic_seconds"), event.get("completed_monotonic_seconds")
+    if not _finite_number(started, positive=True) \
+        or (completed is not None and not _finite_number(completed, positive=True)):
+        return False
+    return completed is None or completed >= started
+
+
+def _selected_event_matches_raw_observation(
+    event: dict[str, Any], observations: list[Any], report: dict[str, Any],
+) -> bool:
+    if not isinstance(event, dict):
+        return False
+    for plan in report["plans"]:
+        for span in plan["selected_spans"]:
+            if not isinstance(span, dict):
+                continue
+            if span.get("resource_id") != event.get("resource_id") or not _ranges_overlap(event, span):
+                continue
+            projected = {
+                "resource_id": event["resource_id"],
+                "kind": span["kind"],
+                "range_start": event["range_start"],
+                "range_end_exclusive": event["range_end_exclusive"],
+                "status_code": event["status_code"],
+                "body_complete": event["body_complete"],
+                "bytes_observed": event["bytes_observed"],
+                "request_started_monotonic_seconds": event["request_started_monotonic_seconds"],
+                "completed_monotonic_seconds": event["completed_monotonic_seconds"],
+            }
+            if projected in observations:
+                return True
+    return False
 
 
 def _ranges_overlap(left: dict[str, Any], right: dict[str, Any]) -> bool:
@@ -910,7 +1044,93 @@ def _project_stalls(measurement: Any) -> dict[str, Any]:
     return {"status": "available", "events": projected}
 
 
-def _compare_measurements(off: dict[str, Any], on: dict[str, Any]) -> dict[str, Any]:
+def _relative_monotonic_time(timestamp: Any, recovery: Any) -> dict[str, Any]:
+    if not _finite_number(timestamp, positive=True) or not _finite_number(recovery, positive=True):
+        return {"status": "unavailable", "reason": "missing_or_invalid_clock"}
+    delta = timestamp - recovery
+    if not math.isfinite(delta):
+        return {"status": "unavailable", "reason": "missing_or_invalid_clock"}
+    return {"status": "available", "seconds_after_recovery": delta}
+
+
+def _project_origin_recovery_arm(value: dict[str, Any]) -> dict[str, Any]:
+    measurement = value.get("recovery_measurement")
+    recovery = _recovery_epoch(measurement)
+    request = value.get("first_recovery_high_origin_request")
+    request_time = request.get("monotonic_seconds") if isinstance(request, dict) else None
+    ingress = (
+        value.get("first_recovery_high_video_media_ingress")
+        if value.get("high_video_media_ingress_capture_status") == "captured" else None
+    )
+    ingress_time = ingress.get("request_observed_monotonic_seconds") if isinstance(ingress, dict) else None
+    ingress_status = ingress.get("handler_status_code") if isinstance(ingress, dict) else None
+    body = value.get("first_recovery_high_completed_source_body")
+    body_time = body.get("completed_monotonic_seconds") if isinstance(body, dict) else None
+    decoded_time = value.get("first_recovery_high_decoded_monotonic_seconds")
+    recovery_preparation = value.get("recovery_preparation")
+    prep = recovery_preparation if isinstance(recovery_preparation, dict) else {}
+    admitted_time = prep.get("admitted_sample_monotonic_seconds")
+    terminal_time = prep.get("terminal_observed_monotonic_seconds")
+    window_start = prep.get("window_start_seconds")
+    window_end = prep.get("window_end_seconds")
+    window_valid = _finite_number(window_start) and _finite_number(window_end) and window_end > window_start
+    samples = measurement.get("high_samples") if isinstance(measurement, dict) else None
+    first_sample = samples[0] if isinstance(samples, list) and samples else None
+    first_media_time = first_sample.get("display_time_seconds") if isinstance(first_sample, dict) else None
+    media_coverage: bool | None = None
+    if window_valid and _finite_number(first_media_time) and first_media_time >= 0:
+        media_coverage = window_start <= first_media_time < window_end
+    toggle = value.get("probe_toggle")
+    probe_toggle = {
+        key: toggle[key] for key in PROBE_TOGGLE_FIELDS
+    } if isinstance(toggle, dict) else None
+    successful_sample_time = (
+        toggle.get("first_successful_sample_monotonic_seconds") if isinstance(toggle, dict) else None
+    )
+    lan_get = _relative_monotonic_time(ingress_time, recovery)
+    if lan_get["status"] == "available" and type(ingress_status) is int and 100 <= ingress_status <= 599:
+        lan_get["handler_status_code"] = ingress_status
+    return {
+        "probe_toggle": probe_toggle,
+        "first_high_lan_get_after_recovery": lan_get,
+        "first_high_origin_range_request_after_recovery": _relative_monotonic_time(request_time, recovery),
+        "first_high_source_body_complete_after_recovery": _relative_monotonic_time(body_time, recovery),
+        "first_qualified_sample_after_recovery": _relative_monotonic_time(successful_sample_time, recovery),
+        "first_high_decoded_after_recovery": _relative_monotonic_time(decoded_time, recovery),
+        "recovery_preparation": {
+            "plan_admitted_sample_monotonic_seconds": (
+                admitted_time if _finite_number(admitted_time, positive=True) else None
+            ),
+            "plan_admitted_sample_after_recovery": _relative_monotonic_time(admitted_time, recovery),
+            "terminal_observed_monotonic_seconds": (
+                terminal_time if _finite_number(terminal_time, positive=True) else None
+            ),
+            "initial_window_readable": prep.get("initial_window_readable")
+            if type(prep.get("initial_window_readable")) is bool else None,
+            "window_readable": prep.get("window_readable")
+            if type(prep.get("window_readable")) is bool else None,
+            "initial_missing_to_final_readable": prep.get("initial_missing_to_final_readable")
+            if type(prep.get("initial_missing_to_final_readable")) is bool else None,
+            "window_start_media_seconds": window_start if window_valid else None,
+            "window_end_media_seconds": window_end if window_valid else None,
+            "first_high_sample_media_seconds": (
+                first_media_time if _finite_number(first_media_time) and first_media_time >= 0 else None
+            ),
+            "window_covers_first_high_sample": media_coverage,
+        },
+        "independent_high_sample_latency": _project_high_latency(
+            measurement, value["native"]["deadline_seconds"],
+        ),
+        "continuity_60_seconds": _project_continuity(
+            measurement.get("timeline") if isinstance(measurement, dict) else None,
+            recovery, 60,
+        ),
+    }
+
+
+def _compare_measurements(
+    off: dict[str, Any], on: dict[str, Any], *, origin_recovery_probe: bool = False,
+) -> dict[str, Any]:
     off_latency = _project_high_latency(
         off.get("recovery_measurement"), off["native"]["deadline_seconds"],
     )
@@ -970,7 +1190,7 @@ def _compare_measurements(off: dict[str, Any], on: dict[str, Any]) -> dict[str, 
             "off": off_extended,
             "on": on_extended,
         }
-    return {
+    result = {
         "latency": latency,
         "continuity_early": early,
         "continuity_extended": extended,
@@ -980,16 +1200,39 @@ def _compare_measurements(off: dict[str, Any], on: dict[str, Any]) -> dict[str, 
             "diagnostic_only": True,
         },
     }
+    if origin_recovery_probe:
+        result["origin_recovery_probe_arms"] = {
+            "off": _project_origin_recovery_arm(off),
+            "on": _project_origin_recovery_arm(on),
+            "mechanism_proof_is_not_displayed_speedup": True,
+        }
+    return result
 
 
-def validate_comparison(off: dict[str, Any], on: dict[str, Any]) -> dict[str, Any]:
-    validate_arm_report(off, expected_arm="off")
-    validate_arm_report(on, expected_arm="on")
+def validate_comparison(
+    off: dict[str, Any], on: dict[str, Any], *, origin_recovery_probe: bool = False,
+) -> dict[str, Any]:
+    validate_arm_report(off, expected_arm="off", origin_recovery_probe=origin_recovery_probe)
+    validate_arm_report(on, expected_arm="on", origin_recovery_probe=origin_recovery_probe)
     if off["reader"]["id"] == on["reader"]["id"] or off["reader"]["session_id"] == on["reader"]["session_id"]:
         raise HighPreparationError("OFF and ON must use distinct fresh reader/session bindings.")
-    if off["eligible"]:
+    if off["eligible"] and not origin_recovery_probe:
         raise HighPreparationError("OFF cannot claim new-coordinator preparation eligibility.")
-    comparison_status = "eligible" if off["status"] == "complete" and on["eligible"] else "inconclusive"
+    probe_complete = True
+    if origin_recovery_probe:
+        on_toggle = on["probe_toggle"]
+        probe_complete = (
+            on_toggle["attempts"] > 0
+            and on_toggle["successful_samples"] > 0
+            and on_toggle["first_attempt_monotonic_seconds"] is not None
+            and on_toggle["first_successful_sample_monotonic_seconds"] is not None
+        )
+    comparison_status = (
+        "eligible"
+        if off["status"] == "complete" and on["status"] == "complete" \
+        and on["eligible"] and probe_complete
+        else "inconclusive"
+    )
     return {
         "schema_version": 1,
         "status": "complete",
@@ -998,7 +1241,9 @@ def validate_comparison(off: dict[str, Any], on: dict[str, Any]) -> dict[str, An
         "exclusive_attribution": "not_proven",
         "causal_faster_selection_claim": False,
         "latency_negative_evidence": False,
-        "recovery_measurements": _compare_measurements(off, on),
+        "recovery_measurements": _compare_measurements(
+            off, on, origin_recovery_probe=origin_recovery_probe,
+        ),
     }
 
 
@@ -1022,7 +1267,10 @@ def _atomic_write_json(path: Path, value: dict[str, Any], maximum_bytes: int) ->
     temporary.replace(path)
 
 
-def run(*, enabled: bool, config_file: Path | None = None, artifact_root: Path | None = None) -> int:
+def run(
+    *, enabled: bool, config_file: Path | None = None, artifact_root: Path | None = None,
+    origin_recovery_probe: bool = False,
+) -> int:
     if not enabled:
         raise HighPreparationError("This runner is opt-in; pass --run explicitly.")
     started = time.monotonic()
@@ -1043,13 +1291,18 @@ def run(*, enabled: bool, config_file: Path | None = None, artifact_root: Path |
         _probe_binary, _test_binary, identities, compile_seconds = _build_and_run_locked(
             config_file=config_file, logs=logs, artifact_dir=run_dir, reports=reports,
             env=env, started=started, total_deadline=total_deadline,
+            origin_recovery_probe=origin_recovery_probe,
         )
         finalize_started = time.monotonic()
         if finalize_started > total_deadline - FINALIZE_BUDGET_SECONDS:
             raise HighPreparationError("No reserved finalization time remained after the native run.")
-        off = _read_arm_report(reports / ARM_REPORTS["off"])
-        on = _read_arm_report(reports / ARM_REPORTS["on"])
-        comparison = validate_comparison(off, on)
+        off = _read_arm_report(
+            reports / ARM_REPORTS["off"], origin_recovery_probe=origin_recovery_probe,
+        )
+        on = _read_arm_report(
+            reports / ARM_REPORTS["on"], origin_recovery_probe=origin_recovery_probe,
+        )
+        comparison = validate_comparison(off, on, origin_recovery_probe=origin_recovery_probe)
         comparison_status = str(comparison["comparison_status"])
         summary = {
             **comparison,
@@ -1089,6 +1342,10 @@ def run(*, enabled: bool, config_file: Path | None = None, artifact_root: Path |
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run", action="store_true", help="Explicitly opt in to the muted native comparison.")
+    parser.add_argument(
+        "--origin-recovery-probe", action="store_true",
+        help="Explicitly select the origin-recovery probe measurement profile (also requires --run).",
+    )
     parser.add_argument("--local-config", help="Use an existing public local signing-profile path.")
     parser.add_argument("--artifact-dir", help="Use this owned absolute artifact base; a fresh run directory is created below it.")
     args = parser.parse_args(argv)
@@ -1097,7 +1354,10 @@ def main(argv: list[str] | None = None) -> int:
         if config_file is not None and not config_file.is_absolute():
             raise HighPreparationError("--local-config must be an absolute path.")
         artifact_root = resolve_artifact_root(args.artifact_dir)
-        return run(enabled=args.run, config_file=config_file, artifact_root=artifact_root)
+        return run(
+            enabled=args.run, config_file=config_file, artifact_root=artifact_root,
+            origin_recovery_probe=args.origin_recovery_probe,
+        )
     except HighPreparationError as error:
         print(f"[media-high-preparation] {error}", file=sys.stderr)
         return 1

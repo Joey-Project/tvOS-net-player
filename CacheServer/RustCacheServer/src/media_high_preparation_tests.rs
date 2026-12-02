@@ -6,7 +6,7 @@ use std::{
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     pin::Pin,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     task::{Context, Poll},
@@ -37,6 +37,7 @@ use crate::{
     hls_high_preparation::{
         HighPreparationDeferReason, HighPreparationObservation, HighPreparationPlanObservation,
         HighPreparationPlanOutcome, HighPreparationResourceKind,
+        OriginRecoveryProbeSampleObservation,
     },
     hls_playback_context::PlaybackTimingSample,
     hls_readiness::{CacheWindowInspection, CacheWindowReason, CacheWindowState},
@@ -44,11 +45,14 @@ use crate::{
 };
 
 const ARM_REPORT_LIMIT: usize = 64 * 1024;
+const FULL_ARM_REPORT_LIMIT: usize = 8 * 1024 * 1024;
 const CONTROL_MESSAGE_LIMIT: usize = 4 * 1024;
 const CONTROL_FAILURE_DIAGNOSTIC_LIMIT: usize = 4 * 1024;
 const CONTROL_SAMPLE_LIMIT: usize = 1_024;
 const CAUSAL_EVENT_LIMIT: usize = 96;
 const TRACKED_PLAN_LIMIT: usize = 16;
+const FULL_CAPTURE_RECORD_LIMIT: usize = 1_024;
+const FULL_RANGE_EVENT_LIMIT: usize = 8_192;
 const HIGH_PREPARATION_CONTROL_VALIDITY_MILLIS: u64 = 5_000;
 const HIGH_PREPARATION_CONTROL_INTERVAL: Duration = Duration::from_secs(2);
 const HIGH_PREPARATION_PROTECTED_WALL_SECONDS: f64 = 20.0;
@@ -56,6 +60,12 @@ const HIGH_PREPARATION_WINDOW_SECONDS: f64 = 20.0;
 const RECOVERY_HIGH_SAMPLE_LIMIT: usize = 3;
 const RECOVERY_TIMELINE_SAMPLE_LIMIT: usize = 96;
 const RECOVERY_ACCESS_LOG_EVENT_LIMIT: usize = 32;
+const HIGH_VIDEO_MEDIA_RANGE_LIMIT: usize = 4_096;
+const AVMETRICS_ARM_EVENT_LIMIT: usize = 16;
+const AVMETRICS_MEDIA_TIME_LIMIT_SECONDS: f64 = 604_800.0;
+const AVMETRICS_MONOTONIC_TIME_LIMIT_SECONDS: f64 = 1_000_000_000_000.0;
+const AVMETRICS_BITRATE_LIMIT_BPS: u64 = 1_000_000_000_000;
+const AVMETRICS_DIMENSION_LIMIT: u64 = 16_384;
 const ARM_TRANSPORT_BOUNDARY: &str = "in_process_generated_cache_service_trait";
 const OPT_IN_FIXTURE_GENERATION_TIMEOUT: Duration = Duration::from_secs(240);
 
@@ -63,6 +73,28 @@ const OPT_IN_FIXTURE_GENERATION_TIMEOUT: Duration = Duration::from_secs(240);
 enum ArmMode {
     Off,
     On,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ProbeExperimentMode {
+    Legacy,
+    OriginRecoveryProbe,
+}
+
+impl ProbeExperimentMode {
+    fn from_environment() -> Result<Self, String> {
+        match std::env::var_os("LAN_MEDIA_HIGH_PREPARATION_MODE") {
+            None => Ok(Self::Legacy),
+            Some(value) if value.to_str() == Some("origin_recovery_probe") => {
+                Ok(Self::OriginRecoveryProbe)
+            }
+            Some(_) => Err("LAN_MEDIA_HIGH_PREPARATION_MODE is invalid".to_owned()),
+        }
+    }
+
+    fn is_probe_toggle(self) -> bool {
+        self == Self::OriginRecoveryProbe
+    }
 }
 
 impl ArmMode {
@@ -98,6 +130,12 @@ struct ArmReport {
     logical_range_counts: LogicalRangeCounts,
     coordinator_diagnostics: CoordinatorDiagnosticsReport,
     attribution: AttributionReport,
+    high_video_media_ingress_capture_status: &'static str,
+    high_video_media_ingress_unavailable_reason: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    first_recovery_high_video_media_ingress: Option<FirstRecoveryHighVideoMediaIngressReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    avmetrics_rendition_switches: Option<AvmetricsRenditionSwitchesReport>,
     first_recovery_high_origin_request: Option<RecoveryRangeRequest>,
     first_recovery_high_completed_source_body: Option<FirstCompletedSourceBody>,
     first_recovery_high_decoded_monotonic_seconds: Option<f64>,
@@ -106,6 +144,20 @@ struct ArmReport {
     inconclusive_reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     retained_assessment_diagnostics: Option<PlanAssessmentCountsReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    probe_toggle: Option<ProbeToggleReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    full_range_observations: Option<FullRangeObservationsReport>,
+}
+
+#[derive(Serialize)]
+struct ProbeToggleReport {
+    preparation_enabled: bool,
+    probe_enabled: bool,
+    attempts: u64,
+    successful_samples: u64,
+    first_attempt_monotonic_seconds: Option<f64>,
+    first_successful_sample_monotonic_seconds: Option<f64>,
 }
 
 #[derive(Serialize)]
@@ -287,6 +339,25 @@ struct TransferEventRetentionReport {
     player_ring_truncated: bool,
 }
 
+#[derive(Serialize)]
+struct FullRangeObservationsReport {
+    origin: Vec<FullRangeObservationReport>,
+    player: Vec<FullRangeObservationReport>,
+}
+
+#[derive(Clone, Serialize)]
+struct FullRangeObservationReport {
+    resource_id: String,
+    kind: &'static str,
+    range_start: u64,
+    range_end_exclusive: u64,
+    status_code: u16,
+    body_complete: Option<bool>,
+    bytes_observed: Option<u64>,
+    request_started_monotonic_seconds: f64,
+    completed_monotonic_seconds: Option<f64>,
+}
+
 #[derive(Clone, Serialize)]
 struct SelectedSpanReport {
     kind: &'static str,
@@ -329,6 +400,8 @@ struct PlanReport {
 
 #[derive(Clone, Serialize)]
 struct RangeTransferReport {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    kind: Option<&'static str>,
     context_id: String,
     reader_id: String,
     session_id: String,
@@ -353,6 +426,51 @@ struct RecoveryRangeRequest {
     range_start: u64,
     range_length: u64,
     status_code: u16,
+}
+
+#[derive(Clone, Serialize)]
+struct FirstRecoveryHighVideoMediaIngressReport {
+    resource_id: String,
+    range_start: u64,
+    range_end_exclusive: u64,
+    fragment_ordinal_zero_based: u64,
+    media_start_seconds: f64,
+    media_end_seconds: f64,
+    request_observed_monotonic_seconds: Option<f64>,
+    handler_response_observed: bool,
+    handler_status_code: Option<u16>,
+    handler_headers_returned_monotonic_seconds: Option<f64>,
+    handler_headers_returned_semantics: &'static str,
+}
+
+#[derive(Serialize)]
+struct AvmetricsRenditionSwitchesReport {
+    schema_version: u64,
+    clock: &'static str,
+    status: String,
+    starts_count: u64,
+    completions_count: u64,
+    stream_error_count: u64,
+    source_truncated: bool,
+    source_dropped_count: u64,
+    arm_projection_truncated: bool,
+    arm_projection_dropped_count: u64,
+    events: Vec<AvmetricsRenditionSwitchEventReport>,
+}
+
+#[derive(Serialize)]
+struct AvmetricsRenditionSwitchEventReport {
+    sequence: u64,
+    kind: &'static str,
+    media_time_seconds: Option<f64>,
+    callback_monotonic_seconds: Option<f64>,
+    from_bitrate_bps: Option<u64>,
+    to_bitrate_bps: Option<u64>,
+    from_width: Option<u32>,
+    from_height: Option<u32>,
+    to_width: Option<u32>,
+    to_height: Option<u32>,
+    did_succeed: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -454,6 +572,7 @@ struct PlanLedger {
     order: VecDeque<u64>,
     observed_candidates: u64,
     truncated: bool,
+    full_capture: bool,
 }
 
 #[derive(Clone)]
@@ -483,18 +602,51 @@ struct RawRangeEvent {
     completed_monotonic_seconds: Option<f64>,
 }
 
+#[derive(Clone)]
+struct AdvertisedHighVideoSegment {
+    range_start: u64,
+    range_end_exclusive: u64,
+    fragment_ordinal_zero_based: u64,
+    media_start_seconds: f64,
+    media_end_seconds: f64,
+}
+
+struct HighVideoMediaRangeIndex {
+    initialization_range: Option<(u64, u64)>,
+    segments: HashMap<(u64, u64), Option<AdvertisedHighVideoSegment>>,
+    unavailable_reason: Option<&'static str>,
+}
+
+struct RawHighVideoMediaIngress {
+    resource_id: String,
+    range_start: u64,
+    range_end_exclusive: u64,
+    fragment_ordinal_zero_based: u64,
+    media_start_seconds: f64,
+    media_end_seconds: f64,
+    request_observed_monotonic_seconds: Option<f64>,
+    handler_response_observed: bool,
+    handler_status_code: Option<u16>,
+    handler_headers_returned_monotonic_seconds: Option<f64>,
+}
+
+type HighVideoMediaIngressHandle = Arc<Mutex<RawHighVideoMediaIngress>>;
+
 struct TransferLedger {
     phase: Arc<AtomicU8>,
     binding: ReaderBinding,
     origin_resources: HashMap<String, ResourceIdentity>,
     player_resources: HashMap<String, ResourceIdentity>,
+    advertised_high_video_ranges: OnceLock<HighVideoMediaRangeIndex>,
     origin_events: Mutex<VecDeque<RawRangeEvent>>,
     player_events: Mutex<VecDeque<RawRangeEvent>>,
     origin_events_observed: std::sync::atomic::AtomicU64,
     player_events_observed: std::sync::atomic::AtomicU64,
     first_recovery_high_body: Mutex<Option<RawRangeEvent>>,
+    first_recovery_high_video_media_ingress: Mutex<Option<HighVideoMediaIngressHandle>>,
     origin_events_truncated: AtomicBool,
     player_events_truncated: AtomicBool,
+    full_capture: bool,
 }
 
 #[derive(Clone)]
@@ -823,6 +975,7 @@ impl TransferLedger {
         phase: Arc<std::sync::atomic::AtomicU8>,
         session: &HlsPlaybackSession,
         binding: ReaderBinding,
+        full_capture: bool,
     ) -> Result<Arc<Self>, String> {
         let audio = session
             .variant
@@ -848,13 +1001,16 @@ impl TransferLedger {
             binding,
             origin_resources,
             player_resources,
+            advertised_high_video_ranges: OnceLock::new(),
             origin_events: Mutex::new(VecDeque::new()),
             player_events: Mutex::new(VecDeque::new()),
             origin_events_observed: std::sync::atomic::AtomicU64::new(0),
             player_events_observed: std::sync::atomic::AtomicU64::new(0),
             first_recovery_high_body: Mutex::new(None),
+            first_recovery_high_video_media_ingress: Mutex::new(None),
             origin_events_truncated: AtomicBool::new(false),
             player_events_truncated: AtomicBool::new(false),
+            full_capture,
         }))
     }
 
@@ -874,6 +1030,7 @@ impl TransferLedger {
             &self.origin_events,
             &self.origin_events_observed,
             &self.origin_events_truncated,
+            self.full_capture,
             event,
         );
     }
@@ -883,8 +1040,103 @@ impl TransferLedger {
             &self.player_events,
             &self.player_events_observed,
             &self.player_events_truncated,
+            self.full_capture,
             event,
         );
+    }
+
+    fn begin_first_high_video_media_ingress(
+        &self,
+        request: &HttpRequest,
+        request_observed_monotonic_seconds: Option<f64>,
+    ) -> Option<HighVideoMediaIngressHandle> {
+        if self.phase.load(Ordering::Acquire) != PHASE_RECOVERY
+            || request.method() != Method::GET
+            || !diagnostic_reader_matches(request.uri(), &self.binding.reader_id)
+        {
+            return None;
+        }
+        let identity = player_request_identity(request, self)?;
+        if identity.kind != HighPreparationResourceKind::Video {
+            return None;
+        }
+        let (range_start, range_end_exclusive) = parse_single_half_open_range(request.headers())?;
+        let segment = self
+            .advertised_high_video_ranges
+            .get()?
+            .segment_for_request(range_start, range_end_exclusive)?;
+        let mut first = self.first_recovery_high_video_media_ingress.lock().ok()?;
+        let request_observed_monotonic_seconds = request_observed_monotonic_seconds
+            .filter(|seconds| seconds.is_finite() && *seconds > 0.0);
+        let event = Arc::new(Mutex::new(RawHighVideoMediaIngress {
+            resource_id: identity.resource_id,
+            range_start,
+            range_end_exclusive,
+            fragment_ordinal_zero_based: segment.fragment_ordinal_zero_based,
+            media_start_seconds: segment.media_start_seconds,
+            media_end_seconds: segment.media_end_seconds,
+            request_observed_monotonic_seconds,
+            handler_response_observed: false,
+            handler_status_code: None,
+            handler_headers_returned_monotonic_seconds: None,
+        }));
+        let should_retain = match first.as_ref() {
+            None => true,
+            Some(previous) => {
+                let previous = previous.lock().ok()?;
+                matches!(
+                    (
+                        request_observed_monotonic_seconds,
+                        previous.request_observed_monotonic_seconds
+                    ),
+                    (Some(candidate), Some(current)) if candidate < current
+                )
+            }
+        };
+        if !should_retain {
+            return None;
+        }
+        *first = Some(Arc::clone(&event));
+        Some(event)
+    }
+
+    fn finish_high_video_media_ingress(
+        &self,
+        event: &HighVideoMediaIngressHandle,
+        status_code: u16,
+        headers_returned_monotonic_seconds: Option<f64>,
+    ) {
+        if let Ok(mut event) = event.lock() {
+            event.handler_response_observed = true;
+            event.handler_status_code = Some(status_code);
+            event.handler_headers_returned_monotonic_seconds = headers_returned_monotonic_seconds;
+        }
+    }
+}
+
+impl HighVideoMediaRangeIndex {
+    fn unavailable(reason: &'static str) -> Self {
+        Self {
+            initialization_range: None,
+            segments: HashMap::new(),
+            unavailable_reason: Some(reason),
+        }
+    }
+
+    fn segment_for_request(
+        &self,
+        range_start: u64,
+        range_end_exclusive: u64,
+    ) -> Option<AdvertisedHighVideoSegment> {
+        if self.unavailable_reason.is_some()
+            || self.initialization_range == Some((range_start, range_end_exclusive))
+        {
+            return None;
+        }
+        self.segments
+            .get(&(range_start, range_end_exclusive))
+            .cloned()
+            .flatten()
     }
 }
 
@@ -957,6 +1209,16 @@ async fn observe_player_ingress(
     request: HttpRequest,
     next: Next,
 ) -> Response<Body> {
+    let request_observed_monotonic_seconds = if ledger.phase.load(Ordering::Acquire)
+        == PHASE_RECOVERY
+        && request.method() == Method::GET
+    {
+        monotonic_clock_seconds().ok()
+    } else {
+        None
+    };
+    let high_video_ingress =
+        ledger.begin_first_high_video_media_ingress(&request, request_observed_monotonic_seconds);
     let capture = if ledger.phase.load(Ordering::Acquire) == PHASE_RECOVERY
         && player_reader_matches(request.uri(), &ledger.binding.reader_id)
     {
@@ -973,6 +1235,14 @@ async fn observe_player_ingress(
         None
     };
     let response = next.run(request).await;
+    if let Some(event) = high_video_ingress {
+        let headers_returned_monotonic_seconds = monotonic_clock_seconds().ok();
+        ledger.finish_high_video_media_ingress(
+            &event,
+            response.status().as_u16(),
+            headers_returned_monotonic_seconds,
+        );
+    }
     let Some((identity, range_start, range_end_exclusive, request_started_monotonic_seconds)) =
         capture
     else {
@@ -1002,6 +1272,17 @@ fn player_reader_matches(uri: &axum::http::Uri, expected_reader: &str) -> bool {
         .next()
         .is_some_and(|(_, value)| value == expected_reader)
         && matching.next().is_none()
+}
+
+fn diagnostic_reader_matches(uri: &axum::http::Uri, expected_reader: &str) -> bool {
+    let Some(query) = uri.query() else {
+        return false;
+    };
+    let mut parameters = url::form_urlencoded::parse(query.as_bytes());
+    parameters
+        .next()
+        .is_some_and(|(name, value)| name == "playback_reader" && value == expected_reader)
+        && parameters.next().is_none()
 }
 
 fn player_request_identity(
@@ -1117,6 +1398,7 @@ fn push_recent(
     events: &Mutex<VecDeque<RawRangeEvent>>,
     observed: &std::sync::atomic::AtomicU64,
     truncated: &AtomicBool,
+    full_capture: bool,
     event: RawRangeEvent,
 ) {
     let _ = observed.fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
@@ -1125,9 +1407,17 @@ fn push_recent(
     let Ok(mut events) = events.lock() else {
         return;
     };
-    if events.len() == CAUSAL_EVENT_LIMIT {
-        events.pop_front();
+    let limit = if full_capture {
+        FULL_RANGE_EVENT_LIMIT
+    } else {
+        CAUSAL_EVENT_LIMIT
+    };
+    if events.len() >= limit {
         truncated.store(true, Ordering::Release);
+        if full_capture {
+            return;
+        }
+        events.pop_front();
     }
     events.push_back(event);
 }
@@ -1138,7 +1428,12 @@ impl PlanLedger {
             return;
         }
         self.observed_candidates = self.observed_candidates.saturating_add(1);
-        if self.entries.len() >= TRACKED_PLAN_LIMIT {
+        let limit = if self.full_capture {
+            FULL_CAPTURE_RECORD_LIMIT
+        } else {
+            TRACKED_PLAN_LIMIT
+        };
+        if self.entries.len() >= limit {
             self.truncated = true;
             return;
         }
@@ -1203,11 +1498,15 @@ fn defer_reason_name(reason: HighPreparationDeferReason) -> &'static str {
 
 fn coordinator_diagnostics(
     observation: &HighPreparationObservation,
+    full_capture: bool,
 ) -> CoordinatorDiagnosticsReport {
-    let retained_from = observation
-        .plan_history
-        .len()
-        .saturating_sub(TRACKED_PLAN_LIMIT);
+    let history_limit = if full_capture {
+        FULL_CAPTURE_RECORD_LIMIT
+    } else {
+        TRACKED_PLAN_LIMIT
+    };
+    let retained_from = observation.plan_history.len().saturating_sub(history_limit);
+    let source_overflowed = full_capture && observation.plan_history_overflowed;
     CoordinatorDiagnosticsReport {
         admitted_plans: observation.admitted_plans,
         completed_plans: observation.completed_plans,
@@ -1231,8 +1530,15 @@ fn coordinator_diagnostics(
                 final_inspection: plan.final_inspection.map(Into::into),
             })
             .collect(),
-        projected_history_truncated: observation.plan_history.len() > TRACKED_PLAN_LIMIT,
-        source_history_completeness: "unknown",
+        projected_history_truncated: source_overflowed
+            || observation.plan_history.len() > history_limit,
+        source_history_completeness: if full_capture && !source_overflowed {
+            "complete"
+        } else if source_overflowed {
+            "incomplete"
+        } else {
+            "unknown"
+        },
     }
 }
 
@@ -1246,6 +1552,15 @@ fn span_kind_name(kind: HighPreparationResourceKind) -> &'static str {
 fn parse_half_open_range(headers: &axum::http::HeaderMap) -> Option<(u64, u64)> {
     let (start, inclusive_end) = numeric_range_header(headers)?;
     Some((start, inclusive_end.checked_add(1)?))
+}
+
+fn parse_single_half_open_range(headers: &axum::http::HeaderMap) -> Option<(u64, u64)> {
+    let mut values = headers.get_all(axum::http::header::RANGE).iter();
+    values.next()?;
+    if values.next().is_some() {
+        return None;
+    }
+    parse_half_open_range(headers)
 }
 
 fn exact_read_state(
@@ -1915,8 +2230,10 @@ fn reported_transfer(
     captured: &CapturedPlan,
     binding: &ReaderBinding,
     range: &CandidateRange,
+    full_capture: bool,
 ) -> RangeTransferReport {
     RangeTransferReport {
+        kind: full_capture.then(|| span_kind_name(range.kind)),
         context_id: binding.context_id.clone(),
         reader_id: binding.reader_id.clone(),
         session_id: binding.session_id.clone(),
@@ -1965,7 +2282,13 @@ fn assess_plan(
                 .iter()
                 .find(|event| origin_event_matches_plan(event, captured, range))
             {
-                origin_events.push(reported_transfer(event, captured, binding, range));
+                origin_events.push(reported_transfer(
+                    event,
+                    captured,
+                    binding,
+                    range,
+                    transfers.full_capture,
+                ));
             }
         }
     }
@@ -1977,7 +2300,13 @@ fn assess_plan(
             .iter()
             .find(|range| origin_event_matches_plan(event, captured, range))
     {
-        origin_events.push(reported_transfer(event, captured, binding, range));
+        origin_events.push(reported_transfer(
+            event,
+            captured,
+            binding,
+            range,
+            transfers.full_capture,
+        ));
     }
     if let Ok(events) = transfers.player_events.lock() {
         for range in &captured.before.ranges {
@@ -1985,7 +2314,13 @@ fn assess_plan(
                 .iter()
                 .find(|event| player_event_matches_plan(event, captured, range))
             {
-                player_events.push(reported_transfer(event, captured, binding, range));
+                player_events.push(reported_transfer(
+                    event,
+                    captured,
+                    binding,
+                    range,
+                    transfers.full_capture,
+                ));
             }
         }
     }
@@ -1997,7 +2332,13 @@ fn assess_plan(
             .iter()
             .find(|range| player_event_matches_plan(event, captured, range))
     {
-        player_events.push(reported_transfer(event, captured, binding, range));
+        player_events.push(reported_transfer(
+            event,
+            captured,
+            binding,
+            range,
+            transfers.full_capture,
+        ));
     }
     let completed_origin_overlap = !origin_events.is_empty();
     let player_overlap = !player_events.is_empty();
@@ -2061,6 +2402,37 @@ fn assess_plan(
         player_events,
         eligible,
     }
+}
+
+fn full_range_observation(event: &RawRangeEvent) -> FullRangeObservationReport {
+    FullRangeObservationReport {
+        resource_id: event.resource_id.clone(),
+        kind: span_kind_name(event.kind),
+        range_start: event.range_start,
+        range_end_exclusive: event.range_end_exclusive,
+        status_code: event.status_code,
+        body_complete: event.body_complete,
+        bytes_observed: event.bytes_observed,
+        request_started_monotonic_seconds: event.request_started_monotonic_seconds,
+        completed_monotonic_seconds: event.completed_monotonic_seconds,
+    }
+}
+
+fn full_range_observations(
+    transfers: &TransferLedger,
+) -> Result<FullRangeObservationsReport, String> {
+    let origin = transfers
+        .origin_events
+        .lock()
+        .map_err(|_| "full origin range observation lock was poisoned".to_owned())?;
+    let player = transfers
+        .player_events
+        .lock()
+        .map_err(|_| "full player range observation lock was poisoned".to_owned())?;
+    Ok(FullRangeObservationsReport {
+        origin: origin.iter().map(full_range_observation).collect(),
+        player: player.iter().map(full_range_observation).collect(),
+    })
 }
 
 fn decode_first_recovery_high(probe: &Value) -> Option<f64> {
@@ -2230,6 +2602,183 @@ fn first_completed_high_body(transfers: &TransferLedger) -> Option<FirstComplete
     })
 }
 
+fn first_recovery_high_video_media_ingress(
+    transfers: &TransferLedger,
+) -> Option<FirstRecoveryHighVideoMediaIngressReport> {
+    let handle = transfers
+        .first_recovery_high_video_media_ingress
+        .lock()
+        .ok()?
+        .as_ref()
+        .cloned()?;
+    let event = handle.lock().ok()?;
+    Some(FirstRecoveryHighVideoMediaIngressReport {
+        resource_id: event.resource_id.clone(),
+        range_start: event.range_start,
+        range_end_exclusive: event.range_end_exclusive,
+        fragment_ordinal_zero_based: event.fragment_ordinal_zero_based,
+        media_start_seconds: event.media_start_seconds,
+        media_end_seconds: event.media_end_seconds,
+        request_observed_monotonic_seconds: event.request_observed_monotonic_seconds,
+        handler_response_observed: event.handler_response_observed,
+        handler_status_code: event.handler_status_code,
+        handler_headers_returned_monotonic_seconds: event
+            .handler_headers_returned_monotonic_seconds,
+        handler_headers_returned_semantics: "next_handler_response_returned; not_client_byte_receipt",
+    })
+}
+
+fn high_video_media_ingress_capture_status(
+    transfers: &TransferLedger,
+    ingress: &Option<FirstRecoveryHighVideoMediaIngressReport>,
+) -> (&'static str, Option<&'static str>) {
+    if ingress.is_some() {
+        return ("captured", None);
+    }
+    match transfers.advertised_high_video_ranges.get() {
+        None => (
+            "unavailable",
+            Some("advertised_range_mapping_not_initialized"),
+        ),
+        Some(index) if index.unavailable_reason.is_some() => {
+            ("unavailable", index.unavailable_reason)
+        }
+        Some(_) => ("no_matching_request", None),
+    }
+}
+
+fn project_avmetrics_rendition_switches(
+    native_probe: &Value,
+) -> Option<AvmetricsRenditionSwitchesReport> {
+    let root = native_probe
+        .get("avmetrics_rendition_switches")?
+        .as_object()?;
+    if root.get("schema_version")?.as_u64()? != 1
+        || root.get("clock")?.as_str()? != "CLOCK_MONOTONIC"
+    {
+        return None;
+    }
+    let status = root.get("status")?.as_str()?;
+    if status.is_empty() || status.len() > 64 {
+        return None;
+    }
+    let starts_count = bounded_counter(root.get("starts_count")?)?;
+    let completions_count = bounded_counter(root.get("completions_count")?)?;
+    let stream_error_count = bounded_counter(root.get("stream_error_count")?)?;
+    let source_truncated = root.get("truncated")?.as_bool()?;
+    let source_dropped_count = bounded_counter(root.get("dropped_count")?)?;
+    let source_events = root.get("events")?.as_array()?;
+    if source_events.len() > 64 {
+        return None;
+    }
+    let events = source_events
+        .iter()
+        .take(AVMETRICS_ARM_EVENT_LIMIT)
+        .map(project_avmetrics_rendition_switch_event)
+        .collect::<Option<Vec<_>>>()?;
+    let arm_projection_dropped_count =
+        u64::try_from(source_events.len().saturating_sub(events.len())).ok()?;
+    Some(AvmetricsRenditionSwitchesReport {
+        schema_version: 1,
+        clock: "CLOCK_MONOTONIC",
+        status: status.to_owned(),
+        starts_count,
+        completions_count,
+        stream_error_count,
+        source_truncated,
+        source_dropped_count,
+        arm_projection_truncated: arm_projection_dropped_count > 0,
+        arm_projection_dropped_count,
+        events,
+    })
+}
+
+fn bounded_counter(value: &Value) -> Option<u64> {
+    value.as_u64().filter(|value| *value <= 1_000_000_000)
+}
+
+fn nullable_finite_number(
+    object: &serde_json::Map<String, Value>,
+    name: &str,
+    maximum: f64,
+) -> Option<Option<f64>> {
+    match object.get(name)? {
+        Value::Null => Some(None),
+        Value::Number(number) => {
+            let value = number.as_f64()?;
+            (value.is_finite() && value >= 0.0 && value <= maximum).then_some(Some(value))
+        }
+        _ => None,
+    }
+}
+
+fn nullable_bounded_u64(
+    object: &serde_json::Map<String, Value>,
+    name: &str,
+    maximum: u64,
+) -> Option<Option<u64>> {
+    match object.get(name)? {
+        Value::Null => Some(None),
+        Value::Number(number) => {
+            let value = number.as_u64()?;
+            (value <= maximum).then_some(Some(value))
+        }
+        _ => None,
+    }
+}
+
+fn nullable_dimension(object: &serde_json::Map<String, Value>, name: &str) -> Option<Option<u32>> {
+    match nullable_bounded_u64(object, name, AVMETRICS_DIMENSION_LIMIT)? {
+        Some(value) => Some(Some(u32::try_from(value).ok()?)),
+        None => Some(None),
+    }
+}
+
+fn nullable_bool(object: &serde_json::Map<String, Value>, name: &str) -> Option<Option<bool>> {
+    match object.get(name)? {
+        Value::Null => Some(None),
+        Value::Bool(value) => Some(Some(*value)),
+        _ => None,
+    }
+}
+
+fn project_avmetrics_rendition_switch_event(
+    value: &Value,
+) -> Option<AvmetricsRenditionSwitchEventReport> {
+    let event = value.as_object()?;
+    let sequence = event.get("sequence")?.as_u64().filter(|value| *value > 0)?;
+    let kind = match event.get("kind")?.as_str()? {
+        "switch_start" => "switch_start",
+        "switch_complete" => "switch_complete",
+        _ => return None,
+    };
+    Some(AvmetricsRenditionSwitchEventReport {
+        sequence,
+        kind,
+        media_time_seconds: nullable_finite_number(
+            event,
+            "media_time_seconds",
+            AVMETRICS_MEDIA_TIME_LIMIT_SECONDS,
+        )?,
+        callback_monotonic_seconds: nullable_finite_number(
+            event,
+            "callback_monotonic_seconds",
+            AVMETRICS_MONOTONIC_TIME_LIMIT_SECONDS,
+        )?,
+        from_bitrate_bps: nullable_bounded_u64(
+            event,
+            "from_bitrate_bps",
+            AVMETRICS_BITRATE_LIMIT_BPS,
+        )?,
+        to_bitrate_bps: nullable_bounded_u64(event, "to_bitrate_bps", AVMETRICS_BITRATE_LIMIT_BPS)?,
+        from_width: nullable_dimension(event, "from_width")?,
+        from_height: nullable_dimension(event, "from_height")?,
+        to_width: nullable_dimension(event, "to_width")?,
+        to_height: nullable_dimension(event, "to_height")?,
+        did_succeed: nullable_bool(event, "did_succeed")?,
+    })
+}
+
 fn inconclusive_reason(assessments: &[PlanAssessment]) -> String {
     let Some(assessment) = assessments.last() else {
         return "no_recovery_plan_with_exact_before_state".to_owned();
@@ -2250,10 +2799,44 @@ fn inconclusive_reason(assessments: &[PlanAssessment]) -> String {
     }
 }
 
+fn probe_toggle_report(
+    preparation_enabled: bool,
+    probe_enabled: bool,
+    observation: OriginRecoveryProbeSampleObservation,
+) -> Result<ProbeToggleReport, String> {
+    let first_attempt = observation.first_attempt_monotonic_seconds;
+    let first_success = observation.first_successful_sample_monotonic_seconds;
+    let valid_timestamp = |value: Option<f64>| {
+        value.is_some_and(|timestamp| timestamp.is_finite() && timestamp > 0.0)
+    };
+    if !preparation_enabled
+        || observation.successful_samples > observation.attempts
+        || (observation.attempts == 0 && first_attempt.is_some())
+        || (observation.attempts > 0 && !valid_timestamp(first_attempt))
+        || (observation.successful_samples == 0 && first_success.is_some())
+        || (observation.successful_samples > 0 && !valid_timestamp(first_success))
+        || first_success
+            .zip(first_attempt)
+            .is_some_and(|(success, attempt)| success < attempt)
+        || (!probe_enabled && (observation.attempts != 0 || observation.successful_samples != 0))
+    {
+        return Err("origin recovery probe telemetry was internally inconsistent".to_owned());
+    }
+    Ok(ProbeToggleReport {
+        preparation_enabled,
+        probe_enabled,
+        attempts: observation.attempts,
+        successful_samples: observation.successful_samples,
+        first_attempt_monotonic_seconds: first_attempt,
+        first_successful_sample_monotonic_seconds: first_success,
+    })
+}
+
 // Keep report inputs explicit so the OFF/ON comparison provenance stays visible.
 #[allow(clippy::too_many_arguments)]
 fn build_arm_report(
     mode: ArmMode,
+    probe_toggle: Option<ProbeToggleReport>,
     binding: &ReaderBinding,
     native_probe: &Value,
     challenge_count: u64,
@@ -2338,11 +2921,44 @@ fn build_arm_report(
         .position(|assessment| assessment.eligible)
         .or_else(|| assessments.len().checked_sub(1));
     let chosen_assessment = chosen.and_then(|index| assessments.get(index));
-    let eligible = mode.enabled()
+    let eligible = (mode.enabled() || probe_toggle.is_some())
         && control_error.is_none()
         && !plans.truncated
+        && !observation.plan_history_overflowed
+        && (!transfer_ledger.full_capture
+            || (!transfer_ledger
+                .origin_events_truncated
+                .load(Ordering::Acquire)
+                && !transfer_ledger
+                    .player_events_truncated
+                    .load(Ordering::Acquire)))
         && chosen_assessment.is_some_and(|assessment| assessment.eligible);
-    let status = if mode == ArmMode::Off || eligible {
+    let sample_qualified = probe_toggle
+        .as_ref()
+        .is_none_or(|toggle| mode == ArmMode::Off || toggle.successful_samples > 0);
+    let full_range_observations = if probe_toggle.is_some() {
+        Some(full_range_observations(transfer_ledger)?)
+    } else {
+        None
+    };
+    let capture_failed = probe_toggle.is_some()
+        && (plans.truncated
+            || observation.plan_history_overflowed
+            || transfer_ledger
+                .origin_events_truncated
+                .load(Ordering::Acquire)
+            || transfer_ledger
+                .player_events_truncated
+                .load(Ordering::Acquire));
+    let ingress_failed = probe_toggle.is_some()
+        && high_video_media_ingress_capture_status(
+            transfer_ledger,
+            &first_recovery_high_video_media_ingress(transfer_ledger),
+        )
+        .0 != "captured";
+    let status = if capture_failed || ingress_failed {
+        "failed"
+    } else if mode == ArmMode::Off || (eligible && sample_qualified) {
         "complete"
     } else {
         "inconclusive"
@@ -2354,7 +2970,13 @@ fn build_arm_report(
         .map(|assessment| assessment.player_events.clone())
         .unwrap_or_default();
     let recovery_preparation = chosen_assessment.map(|assessment| assessment.recovery.clone());
-    let reason = if eligible || mode == ArmMode::Off {
+    let reason = if capture_failed {
+        Some("full_probe_toggle_capture_exceeded_a_hard_limit".to_owned())
+    } else if ingress_failed {
+        Some("full_probe_toggle_high_video_ingress_capture_missing".to_owned())
+    } else if mode == ArmMode::On && !sample_qualified {
+        Some("origin_recovery_probe_sample_not_successfully_qualified".to_owned())
+    } else if eligible || mode == ArmMode::Off {
         None
     } else if plans.truncated {
         Some("matching_plan_history_exceeded_the_bounded_retention_limit".to_owned())
@@ -2365,9 +2987,16 @@ fn build_arm_report(
     } else {
         Some("no_recovery_plan_with_exact_before_state".to_owned())
     };
-    let plan_reports = chosen_assessment
-        .map(|assessment| vec![assessment.report.clone()])
-        .unwrap_or_default();
+    let plan_reports = if probe_toggle.is_some() {
+        assessments
+            .iter()
+            .map(|assessment| assessment.report.clone())
+            .collect()
+    } else {
+        chosen_assessment
+            .map(|assessment| vec![assessment.report.clone()])
+            .unwrap_or_default()
+    };
     let challenge_samples_reported = continuous
         .get("challenge_sample_count")
         .and_then(Value::as_u64)
@@ -2380,14 +3009,24 @@ fn build_arm_report(
         readable_resource_ranges: observation.readable_resource_ranges,
         deferred_resource_ranges: observation.deferred_resource_ranges,
     };
+    let plan_limit = if probe_toggle.is_some() {
+        FULL_CAPTURE_RECORD_LIMIT
+    } else {
+        TRACKED_PLAN_LIMIT
+    };
+    let history_overflowed = plans.truncated || observation.plan_history_overflowed;
     let plan_history_retention = PlanHistoryRetentionReport {
         observed_matching_candidates: plans.observed_candidates,
         internally_retained_records: plans.entries.len(),
-        internal_record_limit: TRACKED_PLAN_LIMIT,
+        internal_record_limit: plan_limit,
         serialized_plan_records: plan_reports.len(),
-        serialization_record_limit: 1,
-        producer_history_limit: TRACKED_PLAN_LIMIT,
-        truncated: plans.truncated,
+        serialization_record_limit: if probe_toggle.is_some() {
+            plan_limit
+        } else {
+            1
+        },
+        producer_history_limit: plan_limit,
+        truncated: history_overflowed,
     };
     let recovery_monotonic_seconds = report
         .lock()
@@ -2398,7 +3037,11 @@ fn build_arm_report(
             .origin_events_observed
             .load(Ordering::Acquire),
         origin_witnesses_retained: origin_events.len(),
-        origin_ring_limit: CAUSAL_EVENT_LIMIT,
+        origin_ring_limit: if probe_toggle.is_some() {
+            FULL_RANGE_EVENT_LIMIT
+        } else {
+            CAUSAL_EVENT_LIMIT
+        },
         origin_ring_truncated: transfer_ledger
             .origin_events_truncated
             .load(Ordering::Acquire),
@@ -2406,11 +3049,22 @@ fn build_arm_report(
             .player_events_observed
             .load(Ordering::Acquire),
         player_witnesses_retained: player_events.len(),
-        player_ring_limit: CAUSAL_EVENT_LIMIT,
+        player_ring_limit: if probe_toggle.is_some() {
+            FULL_RANGE_EVENT_LIMIT
+        } else {
+            CAUSAL_EVENT_LIMIT
+        },
         player_ring_truncated: transfer_ledger
             .player_events_truncated
             .load(Ordering::Acquire),
     };
+    let first_recovery_high_video_media_ingress =
+        first_recovery_high_video_media_ingress(transfer_ledger);
+    let (high_video_media_ingress_capture_status, high_video_media_ingress_unavailable_reason) =
+        high_video_media_ingress_capture_status(
+            transfer_ledger,
+            &first_recovery_high_video_media_ingress,
+        );
     Ok(ArmReport {
         schema_version: 1,
         arm: mode.label(),
@@ -2452,11 +3106,15 @@ fn build_arm_report(
         plan_history_retention,
         transfer_event_retention,
         logical_range_counts,
-        coordinator_diagnostics: coordinator_diagnostics(observation),
+        coordinator_diagnostics: coordinator_diagnostics(observation, probe_toggle.is_some()),
         attribution: AttributionReport {
             exclusive_attribution: "not_proven",
             causal_faster_selection_claim: false,
         },
+        high_video_media_ingress_capture_status,
+        high_video_media_ingress_unavailable_reason,
+        first_recovery_high_video_media_ingress,
+        avmetrics_rendition_switches: project_avmetrics_rendition_switches(native_probe),
         first_recovery_high_origin_request: first_high_request(report),
         first_recovery_high_completed_source_body: first_completed_high_body(transfer_ledger),
         first_recovery_high_decoded_monotonic_seconds: decode_first_recovery_high(native_probe),
@@ -2467,6 +3125,8 @@ fn build_arm_report(
         recovery_preparation,
         inconclusive_reason: reason,
         retained_assessment_diagnostics: Some(assessment_counts),
+        probe_toggle,
+        full_range_observations,
     })
 }
 
@@ -2536,7 +3196,7 @@ async fn validate_reader_bound_master_playlist(
     case: NativeCase,
     expected: PlaylistExpectations,
     long_profile: bool,
-) -> Result<HlsPlaylistPreflight, String> {
+) -> Result<(HlsPlaylistPreflight, HighVideoMediaRangeIndex), String> {
     ensure_loopback_url(bound_master_url)?;
     let bound_master_url = url::Url::parse(bound_master_url)
         .map_err(|_| "reader-bound HLS master URL was invalid".to_owned())?;
@@ -2579,7 +3239,7 @@ async fn validate_reader_bound_master_playlist(
         resolve_same_origin_playlist(&canonical_master_url, &canonical_selected.video_uri)?;
     let bound_video_url =
         resolve_same_origin_playlist(&bound_master_url, &bound_selected.video_uri)?;
-    compare_bound_and_canonical_media(
+    let high_video_ranges = compare_bound_and_canonical_media(
         client,
         &canonical_video_url,
         &bound_video_url,
@@ -2607,7 +3267,7 @@ async fn validate_reader_bound_master_playlist(
         (None, None) => {}
         _ => return Err("reader-bound master changed its selected audio playlist".to_owned()),
     }
-    Ok(preflight)
+    Ok((preflight, high_video_ranges))
 }
 
 async fn compare_bound_and_canonical_media(
@@ -2617,7 +3277,7 @@ async fn compare_bound_and_canonical_media(
     reader_id: &str,
     expected_fragments: u64,
     maximum_bytes: usize,
-) -> Result<(), String> {
+) -> Result<HighVideoMediaRangeIndex, String> {
     let canonical_body = fetch_playlist(client, canonical_url, maximum_bytes).await?;
     let bound_body = fetch_playlist(client, bound_url, maximum_bytes).await?;
     validate_media_playlist_body(canonical_url, &canonical_body, expected_fragments)?;
@@ -2628,7 +3288,129 @@ async fn compare_bound_and_canonical_media(
         &bound_body,
         reader_id,
         true,
-    )
+    )?;
+    Ok(advertised_high_video_media_ranges(
+        canonical_url,
+        &canonical_body,
+    ))
+}
+
+fn advertised_high_video_media_ranges(
+    playlist_url: &url::Url,
+    body: &str,
+) -> HighVideoMediaRangeIndex {
+    let lines = body.lines().map(str::trim).collect::<Vec<_>>();
+    let map_lines = lines
+        .iter()
+        .filter_map(|line| line.strip_prefix("#EXT-X-MAP:"))
+        .collect::<Vec<_>>();
+    if map_lines.len() != 1 {
+        return HighVideoMediaRangeIndex::unavailable("ambiguous_initialization_map");
+    }
+    let Some(map_attributes) = parse_hls_attributes(map_lines[0]) else {
+        return HighVideoMediaRangeIndex::unavailable("invalid_initialization_map_uri");
+    };
+    if !map_attributes.contains_key("URI") {
+        return HighVideoMediaRangeIndex::unavailable("missing_initialization_map_uri");
+    }
+    let Some(map_uri) = map_attributes.get("URI") else {
+        return HighVideoMediaRangeIndex::unavailable("missing_initialization_map_uri");
+    };
+    let Some(map_range_text) = map_attributes.get("BYTERANGE") else {
+        return HighVideoMediaRangeIndex::unavailable("missing_initialization_map_range");
+    };
+    if !map_range_text.contains('@') {
+        return HighVideoMediaRangeIndex::unavailable("implicit_initialization_map_range");
+    }
+    let Some((map_start, map_length)) = parse_hls_byte_range(map_range_text) else {
+        return HighVideoMediaRangeIndex::unavailable("invalid_initialization_map_range");
+    };
+    let Some(map_end) = map_start.checked_add(map_length) else {
+        return HighVideoMediaRangeIndex::unavailable("overflowing_initialization_map_range");
+    };
+    let Ok(map_resource) = resolve_playlist_resource(playlist_url, map_uri, None, None) else {
+        return HighVideoMediaRangeIndex::unavailable("invalid_initialization_map_resource");
+    };
+
+    let mut segments = HashMap::new();
+    let mut media_time_seconds = 0.0;
+    let mut ordinal = 0_u64;
+    let mut index = 0;
+    while index < lines.len() {
+        let Some(duration) = lines[index].strip_prefix("#EXTINF:") else {
+            index += 1;
+            continue;
+        };
+        if ordinal as usize >= HIGH_VIDEO_MEDIA_RANGE_LIMIT {
+            return HighVideoMediaRangeIndex::unavailable("too_many_advertised_media_ranges");
+        }
+        let Some(duration) = duration
+            .split_once(',')
+            .map(|(duration, _)| duration)
+            .and_then(|duration| duration.parse::<f64>().ok())
+            .filter(|duration| duration.is_finite() && *duration > 0.0)
+        else {
+            return HighVideoMediaRangeIndex::unavailable("invalid_media_segment_duration");
+        };
+        let Some(range_text) = lines
+            .get(index + 1)
+            .and_then(|line| line.strip_prefix("#EXT-X-BYTERANGE:"))
+        else {
+            return HighVideoMediaRangeIndex::unavailable("missing_media_segment_range");
+        };
+        if !range_text.contains('@') {
+            return HighVideoMediaRangeIndex::unavailable("implicit_media_segment_range");
+        }
+        let Some((range_start, range_length)) = parse_hls_byte_range(range_text) else {
+            return HighVideoMediaRangeIndex::unavailable("invalid_media_segment_range");
+        };
+        let Some(range_end_exclusive) = range_start.checked_add(range_length) else {
+            return HighVideoMediaRangeIndex::unavailable("overflowing_media_segment_range");
+        };
+        let Some(segment_uri) = lines.get(index + 2).copied() else {
+            return HighVideoMediaRangeIndex::unavailable("missing_media_segment_uri");
+        };
+        if resolve_playlist_resource(
+            playlist_url,
+            segment_uri,
+            Some(map_resource.path()),
+            Some((range_start, range_length)),
+        )
+        .is_err()
+        {
+            return HighVideoMediaRangeIndex::unavailable("invalid_media_segment_resource");
+        }
+        let media_end_seconds = media_time_seconds + duration;
+        if !media_end_seconds.is_finite() || media_end_seconds <= media_time_seconds {
+            return HighVideoMediaRangeIndex::unavailable("invalid_accumulated_media_time");
+        }
+        let segment = AdvertisedHighVideoSegment {
+            range_start,
+            range_end_exclusive,
+            fragment_ordinal_zero_based: ordinal,
+            media_start_seconds: media_time_seconds,
+            media_end_seconds,
+        };
+        match segments.entry((range_start, range_end_exclusive)) {
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(Some(segment));
+            }
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                entry.insert(None);
+            }
+        }
+        ordinal = ordinal.saturating_add(1);
+        media_time_seconds = media_end_seconds;
+        index += 3;
+    }
+    if ordinal == 0 {
+        return HighVideoMediaRangeIndex::unavailable("no_advertised_media_segments");
+    }
+    HighVideoMediaRangeIndex {
+        initialization_range: Some((map_start, map_end)),
+        segments,
+        unavailable_reason: None,
+    }
 }
 
 fn compare_reader_bound_playlist(
@@ -2884,7 +3666,7 @@ fn build_native_high_preparation_fixture_session(
     Ok(session)
 }
 
-async fn run_arm(mode: ArmMode) -> Result<ArmReport, String> {
+async fn run_arm(mode: ArmMode, experiment_mode: ProbeExperimentMode) -> Result<ArmReport, String> {
     if std::env::var("LAN_MEDIA_HIGH_PREPARATION_SYSTEM_MUTED").as_deref() != Ok("verified") {
         return Err("system audio mute was not verified before native playback".to_owned());
     }
@@ -2930,18 +3712,42 @@ async fn run_arm(mode: ArmMode) -> Result<ArmReport, String> {
     let media_address = media_listener
         .local_addr()
         .map_err(|_| "fixture media loopback address is unavailable".to_owned())?;
-    let mut state = create_app_state(
-        &temporary_root,
-        directories,
-        media_address,
-        &ffmpeg,
-        false,
-        NativeCase::ProgressiveAbr.cache_limit_bytes(),
-    )?;
+    let preparation_enabled = experiment_mode.is_probe_toggle() || mode.enabled();
+    let probe_enabled = experiment_mode.is_probe_toggle() && mode.enabled();
+    let mut state = if experiment_mode.is_probe_toggle() {
+        create_app_state_with_origin_recovery_probe(
+            &temporary_root,
+            directories,
+            media_address,
+            &ffmpeg,
+            false,
+            NativeCase::ProgressiveAbr.cache_limit_bytes(),
+            probe_enabled,
+        )?
+    } else {
+        create_app_state(
+            &temporary_root,
+            directories,
+            media_address,
+            &ffmpeg,
+            false,
+            NativeCase::ProgressiveAbr.cache_limit_bytes(),
+        )?
+    };
     state.hls_upstream_client = local_only_http_client()?;
+    if experiment_mode.is_probe_toggle() {
+        state.hls_high_preparation.enable_full_history_for_tests();
+    }
     state
         .hls_high_preparation
-        .set_enabled_for_tests(mode.enabled());
+        .set_enabled_for_tests(preparation_enabled);
+    let (actual_preparation_enabled, actual_probe_enabled) =
+        state.hls_high_preparation.runtime_options_for_tests();
+    if actual_preparation_enabled != preparation_enabled || actual_probe_enabled != probe_enabled {
+        return Err(
+            "HLS preparation/probe runtime options did not match the requested arm".to_owned(),
+        );
+    }
 
     let task = state
         .tasks
@@ -2980,8 +3786,12 @@ async fn run_arm(mode: ArmMode) -> Result<ArmReport, String> {
         session_id: task_id.clone(),
         session_generation: generation,
     };
-    let transfer_ledger =
-        TransferLedger::new(Arc::clone(&origin.phase), &session, middleware_binding)?;
+    let transfer_ledger = TransferLedger::new(
+        Arc::clone(&origin.phase),
+        &session,
+        middleware_binding,
+        experiment_mode.is_probe_toggle(),
+    )?;
 
     let origin_router = Router::new()
         .route("/{file_name}", get(origin_get).head(origin_head))
@@ -3012,7 +3822,7 @@ async fn run_arm(mode: ArmMode) -> Result<ArmReport, String> {
     let master_url = format!("{master_url}?playback_reader={reader_id}");
     ensure_loopback_url(&master_url)?;
     let client = local_only_http_client()?;
-    let playlist_preflight = validate_reader_bound_master_playlist(
+    let (playlist_preflight, high_video_media_ranges) = validate_reader_bound_master_playlist(
         &client,
         &master_url,
         &reader_id,
@@ -3028,6 +3838,10 @@ async fn run_arm(mode: ArmMode) -> Result<ArmReport, String> {
         true,
     )
     .await?;
+    transfer_ledger
+        .advertised_high_video_ranges
+        .set(high_video_media_ranges)
+        .map_err(|_| "high-video ingress range mapping was already initialized".to_owned())?;
     super::require_high_playback_sidx_maps(&state, &session, generation)?;
     if let Ok(mut report) = fixture_report.lock() {
         report.hls_playlist_preflight = Some(playlist_preflight);
@@ -3062,13 +3876,27 @@ async fn run_arm(mode: ArmMode) -> Result<ArmReport, String> {
         &origin,
         &transfer_ledger,
         &fixture_report,
+        experiment_mode.is_probe_toggle(),
     )
     .await;
     media_task.stop().await;
     origin_task.stop().await;
     let (probe, challenge_count, control_error, plans, observation, binding) = phase_result?;
+    let probe_toggle = if experiment_mode.is_probe_toggle() {
+        let sample_observation = state
+            .hls_high_preparation
+            .origin_recovery_probe_sample_observation_for_tests();
+        Some(probe_toggle_report(
+            preparation_enabled,
+            probe_enabled,
+            sample_observation,
+        )?)
+    } else {
+        None
+    };
     build_arm_report(
         mode,
+        probe_toggle,
         &binding,
         &probe,
         challenge_count,
@@ -3097,6 +3925,7 @@ async fn run_arm_phase(
     origin: &Arc<OriginState>,
     transfers: &TransferLedger,
     report: &ReportStore,
+    full_capture: bool,
 ) -> Result<
     (
         Value,
@@ -3157,7 +3986,10 @@ async fn run_arm_phase(
     };
     let mut ticket = ticket;
     let mut ticket_received_at = Instant::now();
-    let mut plans = PlanLedger::default();
+    let mut plans = PlanLedger {
+        full_capture,
+        ..PlanLedger::default()
+    };
     let mut observation = state.hls_high_preparation.observation_for_tests();
     let mut challenge_count = 0_u64;
     let mut control_error = None;
@@ -3228,6 +4060,19 @@ async fn run_arm_phase(
         Err(_) => Err("native probe result exceeded its bounded join grace".to_owned()),
     };
     close_result?;
+    if full_capture {
+        let final_observation = state.hls_high_preparation.observation_for_tests();
+        refresh_plan_ledger(
+            state,
+            &final_observation,
+            &mut plans,
+            transfers,
+            None,
+            &binding,
+        )
+        .await?;
+        observation = final_observation;
+    }
     let probe = parse_probe_result(process?, report)?;
     Ok((
         probe,
@@ -3240,6 +4085,8 @@ async fn run_arm_phase(
 }
 
 pub(super) async fn run_native_high_preparation_off_on_comparison() {
+    let experiment_mode = ProbeExperimentMode::from_environment()
+        .expect("LAN_MEDIA_HIGH_PREPARATION_MODE must be absent or an exact supported value");
     let artifact_directory = std::env::var_os("LAN_MEDIA_HIGH_PREPARATION_ARTIFACTS")
         .map(PathBuf::from)
         .expect("the opt-in wrapper must provide a private reports directory");
@@ -3247,15 +4094,17 @@ pub(super) async fn run_native_high_preparation_off_on_comparison() {
         .expect("the opt-in reports directory must already exist");
     assert!(metadata.is_dir() && !metadata.file_type().is_symlink());
 
-    let off = run_arm(ArmMode::Off)
+    let off = run_arm(ArmMode::Off, experiment_mode)
         .await
         .expect("OFF arm must complete its muted automatic native phase");
     assert_eq!(off.arm, "off");
-    assert!(!off.eligible);
+    if !experiment_mode.is_probe_toggle() {
+        assert!(!off.eligible);
+    }
     write_arm_report(&artifact_directory.join("off.json"), &off)
         .expect("bounded OFF report should be written");
 
-    let on = run_arm(ArmMode::On)
+    let on = run_arm(ArmMode::On, experiment_mode)
         .await
         .expect("ON arm must complete or explicitly report semantic ineligibility");
     assert_eq!(on.arm, "on");
@@ -3266,8 +4115,13 @@ pub(super) async fn run_native_high_preparation_off_on_comparison() {
 fn write_arm_report(path: &Path, report: &ArmReport) -> Result<(), String> {
     let bytes = serde_json::to_vec(report)
         .map_err(|_| "high-preparation arm report could not be encoded".to_owned())?;
-    if bytes.len() > ARM_REPORT_LIMIT {
-        return Err("high-preparation arm report exceeded its 64 KiB limit".to_owned());
+    let limit = if report.probe_toggle.is_some() {
+        FULL_ARM_REPORT_LIMIT
+    } else {
+        ARM_REPORT_LIMIT
+    };
+    if bytes.len() > limit {
+        return Err("high-preparation arm report exceeded its mode-specific limit".to_owned());
     }
     let mut file = OpenOptions::new()
         .write(true)
@@ -3552,14 +4406,80 @@ mod pure_helper_tests {
             binding: test_binding(),
             origin_resources: HashMap::new(),
             player_resources: HashMap::new(),
+            advertised_high_video_ranges: OnceLock::new(),
             origin_events: Mutex::new(VecDeque::new()),
             player_events: Mutex::new(VecDeque::new()),
             origin_events_observed: std::sync::atomic::AtomicU64::new(0),
             player_events_observed: std::sync::atomic::AtomicU64::new(0),
             first_recovery_high_body: Mutex::new(None),
+            first_recovery_high_video_media_ingress: Mutex::new(None),
             origin_events_truncated: AtomicBool::new(false),
             player_events_truncated: AtomicBool::new(false),
+            full_capture: false,
         }
+    }
+
+    fn test_high_video_media_range_index() -> HighVideoMediaRangeIndex {
+        HighVideoMediaRangeIndex {
+            initialization_range: Some((0, 10)),
+            segments: HashMap::from([
+                (
+                    (10, 110),
+                    Some(AdvertisedHighVideoSegment {
+                        range_start: 10,
+                        range_end_exclusive: 110,
+                        fragment_ordinal_zero_based: 0,
+                        media_start_seconds: 0.0,
+                        media_end_seconds: 2.5,
+                    }),
+                ),
+                (
+                    (110, 310),
+                    Some(AdvertisedHighVideoSegment {
+                        range_start: 110,
+                        range_end_exclusive: 310,
+                        fragment_ordinal_zero_based: 1,
+                        media_start_seconds: 2.5,
+                        media_end_seconds: 4.0,
+                    }),
+                ),
+            ]),
+            unavailable_reason: None,
+        }
+    }
+
+    fn test_video_ingress_ledger() -> TransferLedger {
+        let mut ledger = test_transfer_ledger();
+        ledger.player_resources.insert(
+            "video".to_owned(),
+            ResourceIdentity {
+                resource_id: "video".to_owned(),
+                kind: HighPreparationResourceKind::Video,
+            },
+        );
+        ledger.player_resources.insert(
+            "audio".to_owned(),
+            ResourceIdentity {
+                resource_id: "audio".to_owned(),
+                kind: HighPreparationResourceKind::Audio,
+            },
+        );
+        assert!(
+            ledger
+                .advertised_high_video_ranges
+                .set(test_high_video_media_range_index())
+                .is_ok()
+        );
+        ledger
+    }
+
+    fn test_video_ingress_request(path: &str, query: &str, range: &str) -> HttpRequest {
+        HttpRequest::builder()
+            .method(Method::GET)
+            .uri(format!("/hls/session/{path}?{query}"))
+            .header(axum::http::header::RANGE, range)
+            .body(Body::empty())
+            .expect("test ingress request should build")
     }
 
     fn strict_origin_headers(start: u64, end_exclusive: u64, total: u64) -> axum::http::HeaderMap {
@@ -3772,6 +4692,287 @@ mod pure_helper_tests {
         server.abort();
     }
 
+    #[test]
+    fn advertised_high_video_range_index_maps_only_explicit_media_segments() {
+        let playlist_url = url::Url::parse("http://127.0.0.1/hls/session/video.m3u8").unwrap();
+        let playlist = "#EXTM3U\n\
+#EXT-X-MAP:URI=\"video.mp4\",BYTERANGE=\"10@0\"\n\
+#EXTINF:2.500,\n\
+#EXT-X-BYTERANGE:100@10\n\
+video.mp4\n\
+#EXTINF:1.500,\n\
+#EXT-X-BYTERANGE:200@110\n\
+video.mp4\n\
+#EXT-X-ENDLIST\n";
+        let ranges = advertised_high_video_media_ranges(&playlist_url, playlist);
+        assert_eq!(ranges.unavailable_reason, None);
+        assert!(ranges.segment_for_request(0, 10).is_none());
+        let first = ranges
+            .segment_for_request(10, 110)
+            .expect("first media segment should have exact range metadata");
+        assert_eq!(first.range_start, 10);
+        assert_eq!(first.range_end_exclusive, 110);
+        assert_eq!(first.fragment_ordinal_zero_based, 0);
+        assert_eq!(first.media_start_seconds, 0.0);
+        assert_eq!(first.media_end_seconds, 2.5);
+        let second = ranges
+            .segment_for_request(110, 310)
+            .expect("second media segment should have exact range metadata");
+        assert_eq!(second.fragment_ordinal_zero_based, 1);
+        assert_eq!(second.media_start_seconds, 2.5);
+        assert_eq!(second.media_end_seconds, 4.0);
+
+        let implicit_range = playlist.replace("100@10", "100");
+        assert_eq!(
+            advertised_high_video_media_ranges(&playlist_url, &implicit_range).unavailable_reason,
+            Some("implicit_media_segment_range")
+        );
+
+        let duplicate_range = playlist.replace("200@110", "100@10");
+        let ambiguous = advertised_high_video_media_ranges(&playlist_url, &duplicate_range);
+        assert!(ambiguous.segment_for_request(10, 110).is_none());
+    }
+
+    #[test]
+    fn first_high_video_media_ingress_requires_recovery_reader_resource_and_exact_range() {
+        let ledger = test_video_ingress_ledger();
+        let invalid_requests = [
+            test_video_ingress_request(
+                "segments/video",
+                "playback_reader=bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+                "bytes=10-109",
+            ),
+            test_video_ingress_request(
+                "segments/video",
+                &format!("playback_reader={TEST_READER}&probe=1"),
+                "bytes=10-109",
+            ),
+            test_video_ingress_request(
+                "segments/video",
+                &format!("playback_reader={TEST_READER}"),
+                "bytes=10-108",
+            ),
+            test_video_ingress_request(
+                "segments/video",
+                &format!("playback_reader={TEST_READER}"),
+                "bytes=0-9",
+            ),
+            test_video_ingress_request(
+                "segments/audio",
+                &format!("playback_reader={TEST_READER}"),
+                "bytes=10-109",
+            ),
+            test_video_ingress_request(
+                "video.m3u8",
+                &format!("playback_reader={TEST_READER}"),
+                "bytes=10-109",
+            ),
+        ];
+        for request in &invalid_requests {
+            assert!(
+                ledger
+                    .begin_first_high_video_media_ingress(request, Some(1.0))
+                    .is_none()
+            );
+        }
+
+        let mut multiple_ranges = test_video_ingress_request(
+            "segments/video",
+            &format!("playback_reader={TEST_READER}"),
+            "bytes=10-109",
+        );
+        multiple_ranges
+            .headers_mut()
+            .append(axum::http::header::RANGE, "bytes=110-309".parse().unwrap());
+        assert!(
+            ledger
+                .begin_first_high_video_media_ingress(&multiple_ranges, Some(1.0))
+                .is_none()
+        );
+
+        ledger.phase.store(PHASE_BAD_HIGH, Ordering::Release);
+        let before_recovery = test_video_ingress_request(
+            "segments/video",
+            &format!("playback_reader={TEST_READER}"),
+            "bytes=10-109",
+        );
+        assert!(
+            ledger
+                .begin_first_high_video_media_ingress(&before_recovery, Some(1.0))
+                .is_none()
+        );
+        ledger.phase.store(PHASE_RECOVERY, Ordering::Release);
+
+        let first_request = test_video_ingress_request(
+            "segments/video",
+            &format!("playback_reader={TEST_READER}"),
+            "bytes=10-109",
+        );
+        let first = ledger
+            .begin_first_high_video_media_ingress(&first_request, Some(7.0))
+            .expect("the exact first recovery segment should be retained");
+        let first = first.lock().unwrap();
+        assert_eq!(first.range_start, 10);
+        assert_eq!(first.range_end_exclusive, 110);
+        assert_eq!(first.fragment_ordinal_zero_based, 0);
+        assert_eq!(first.media_start_seconds, 0.0);
+        assert_eq!(first.media_end_seconds, 2.5);
+        assert_eq!(first.request_observed_monotonic_seconds, Some(7.0));
+        assert!(!first.handler_response_observed);
+    }
+
+    #[tokio::test]
+    async fn first_ingress_survives_later_response_and_is_captured_before_headers() {
+        let ledger = Arc::new(test_video_ingress_ledger());
+        let (entered_sender, entered_receiver) = tokio::sync::oneshot::channel();
+        let (release_sender, release_receiver) = tokio::sync::oneshot::channel();
+        let entered_sender = Arc::new(Mutex::new(Some(entered_sender)));
+        let release_receiver = Arc::new(tokio::sync::Mutex::new(Some(release_receiver)));
+        let route_entered = Arc::clone(&entered_sender);
+        let route_release = Arc::clone(&release_receiver);
+        let route = move |request: HttpRequest| {
+            let route_entered = Arc::clone(&route_entered);
+            let route_release = Arc::clone(&route_release);
+            async move {
+                if parse_single_half_open_range(request.headers()) == Some((10, 110)) {
+                    let entered = route_entered
+                        .lock()
+                        .ok()
+                        .and_then(|mut sender| sender.take());
+                    if let Some(entered) = entered {
+                        let _ = entered.send(());
+                    }
+                    let release = route_release.lock().await.take();
+                    if let Some(release) = release {
+                        let _ = release.await;
+                    }
+                }
+                let mut response = Response::new(Body::empty());
+                *response.status_mut() = StatusCode::PARTIAL_CONTENT;
+                response
+            }
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = axum::Router::new()
+            .route("/hls/session/segments/video", axum::routing::get(route))
+            .layer(from_fn_with_state(
+                Arc::clone(&ledger),
+                observe_player_ingress,
+            ));
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let client = reqwest::Client::new();
+        let url =
+            format!("http://{address}/hls/session/segments/video?playback_reader={TEST_READER}");
+        let first_client = client.clone();
+        let first_url = url.clone();
+        let first_request = tokio::spawn(async move {
+            first_client
+                .get(first_url)
+                .header(reqwest::header::RANGE, "bytes=10-109")
+                .send()
+                .await
+        });
+        entered_receiver
+            .await
+            .expect("first response handler should have started");
+
+        let pending = first_recovery_high_video_media_ingress(&ledger)
+            .expect("arrival should be recorded before handler response");
+        assert_eq!(pending.range_start, 10);
+        assert!(!pending.handler_response_observed);
+        assert_eq!(pending.handler_status_code, None);
+        assert_eq!(pending.handler_headers_returned_monotonic_seconds, None);
+
+        let later_response = client
+            .get(&url)
+            .header(reqwest::header::RANGE, "bytes=110-309")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(later_response.status(), StatusCode::PARTIAL_CONTENT);
+        let still_first = first_recovery_high_video_media_ingress(&ledger)
+            .expect("later response must not replace the first request");
+        assert_eq!(still_first.range_start, 10);
+        assert!(!still_first.handler_response_observed);
+
+        let _ = release_sender.send(());
+        let first_response = first_request.await.unwrap().unwrap();
+        assert_eq!(first_response.status(), StatusCode::PARTIAL_CONTENT);
+        let completed = first_recovery_high_video_media_ingress(&ledger)
+            .expect("first request should be updated after headers return");
+        assert_eq!(completed.range_start, 10);
+        assert!(completed.handler_response_observed);
+        assert_eq!(completed.handler_status_code, Some(206));
+        assert!(
+            completed
+                .handler_headers_returned_monotonic_seconds
+                .is_some_and(|time| time >= completed.request_observed_monotonic_seconds.unwrap())
+        );
+        server.abort();
+    }
+
+    #[test]
+    fn avmetrics_projection_is_typed_bounded_and_keeps_scalar_null_fields() {
+        let event = |sequence| {
+            serde_json::json!({
+                "sequence": sequence,
+                "kind": "switch_complete",
+                "media_time_seconds": 12.5,
+                "callback_monotonic_seconds": 1234.5,
+                "from_bitrate_bps": null,
+                "to_bitrate_bps": 4_000_000,
+                "from_width": null,
+                "from_height": null,
+                "to_width": 1920,
+                "to_height": 1080,
+                "did_succeed": true
+            })
+        };
+        let native_probe = serde_json::json!({
+            "avmetrics_rendition_switches": {
+                "schema_version": 1,
+                "clock": "CLOCK_MONOTONIC",
+                "status": "captured",
+                "starts_count": 12,
+                "completions_count": 8,
+                "stream_error_count": 1,
+                "truncated": false,
+                "dropped_count": 2,
+                "events": (1..=20).map(event).collect::<Vec<_>>()
+            }
+        });
+        let projected = project_avmetrics_rendition_switches(&native_probe)
+            .expect("valid AVMetrics should be retained");
+        assert_eq!(projected.clock, "CLOCK_MONOTONIC");
+        assert_eq!(projected.starts_count, 12);
+        assert_eq!(projected.completions_count, 8);
+        assert_eq!(projected.source_dropped_count, 2);
+        assert!(projected.arm_projection_truncated);
+        assert_eq!(projected.arm_projection_dropped_count, 4);
+        assert_eq!(projected.events.len(), AVMETRICS_ARM_EVENT_LIMIT);
+        assert_eq!(projected.events[0].sequence, 1);
+        assert_eq!(projected.events[0].from_bitrate_bps, None);
+        assert_eq!(projected.events[0].to_width, Some(1920));
+
+        let mut invalid_sequence = native_probe.clone();
+        invalid_sequence["avmetrics_rendition_switches"]["events"][0]["sequence"] =
+            serde_json::json!(0);
+        assert!(project_avmetrics_rendition_switches(&invalid_sequence).is_none());
+
+        let mut invalid_dimension = native_probe.clone();
+        invalid_dimension["avmetrics_rendition_switches"]["events"][0]["to_width"] =
+            serde_json::json!(AVMETRICS_DIMENSION_LIMIT + 1);
+        assert!(project_avmetrics_rendition_switches(&invalid_dimension).is_none());
+
+        let mut excessive_events = native_probe;
+        excessive_events["avmetrics_rendition_switches"]["events"] =
+            serde_json::json!((1..=65).map(event).collect::<Vec<_>>());
+        assert!(project_avmetrics_rendition_switches(&excessive_events).is_none());
+    }
+
     fn test_transfer_event(status_code: u16, request_started: f64) -> RawRangeEvent {
         RawRangeEvent {
             resource_id: "video".to_owned(),
@@ -3784,6 +4985,63 @@ mod pure_helper_tests {
             request_started_monotonic_seconds: request_started,
             completed_monotonic_seconds: Some(request_started + 0.1),
         }
+    }
+
+    #[test]
+    fn full_transfer_history_keeps_earliest_and_latest_then_fails_closed() {
+        let mut transfers = test_transfer_ledger();
+        transfers.full_capture = true;
+        for index in 0..FULL_RANGE_EVENT_LIMIT + 1 {
+            let mut event = test_transfer_event(206, 101.0 + index as f64);
+            event.range_start = index as u64;
+            event.range_end_exclusive = index as u64 + 10;
+            transfers.record_origin_event(event.clone());
+            transfers.record_player_event(event);
+        }
+
+        let origin = transfers.origin_events.lock().unwrap();
+        let player = transfers.player_events.lock().unwrap();
+        assert_eq!(origin.len(), FULL_RANGE_EVENT_LIMIT);
+        assert_eq!(player.len(), FULL_RANGE_EVENT_LIMIT);
+        assert_eq!(origin.front().unwrap().range_start, 0);
+        assert_eq!(
+            origin.back().unwrap().range_start,
+            (FULL_RANGE_EVENT_LIMIT - 1) as u64
+        );
+        assert_eq!(player.front().unwrap().range_start, 0);
+        assert_eq!(
+            player.back().unwrap().range_start,
+            (FULL_RANGE_EVENT_LIMIT - 1) as u64
+        );
+        assert_eq!(
+            transfers.origin_events_observed.load(Ordering::Acquire),
+            (FULL_RANGE_EVENT_LIMIT + 1) as u64
+        );
+        assert_eq!(
+            transfers.player_events_observed.load(Ordering::Acquire),
+            (FULL_RANGE_EVENT_LIMIT + 1) as u64
+        );
+        assert!(transfers.origin_events_truncated.load(Ordering::Acquire));
+        assert!(transfers.player_events_truncated.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn full_transfer_history_over_96_events_does_not_evict_or_mark_truncated() {
+        let mut transfers = test_transfer_ledger();
+        transfers.full_capture = true;
+        for index in 0..=CAUSAL_EVENT_LIMIT {
+            let mut event = test_transfer_event(206, 101.0 + index as f64);
+            event.range_start = index as u64;
+            transfers.record_origin_event(event);
+        }
+        let origin = transfers.origin_events.lock().unwrap();
+        assert_eq!(origin.len(), CAUSAL_EVENT_LIMIT + 1);
+        assert_eq!(origin.front().unwrap().range_start, 0);
+        assert_eq!(
+            origin.back().unwrap().range_start,
+            CAUSAL_EVENT_LIMIT as u64
+        );
+        assert!(!transfers.origin_events_truncated.load(Ordering::Acquire));
     }
 
     #[test]
@@ -4041,6 +5299,38 @@ mod pure_helper_tests {
         assert!(ledger.truncated);
     }
 
+    #[test]
+    fn full_plan_retention_keeps_all_candidates_then_fails_closed_at_limit() {
+        let before = test_before(100.0);
+        let binding = test_binding();
+        let plans = (1..=FULL_CAPTURE_RECORD_LIMIT + 1)
+            .map(|plan_id| {
+                test_plan(
+                    &before,
+                    plan_id as u64,
+                    HighPreparationPlanOutcome::Admitted,
+                    0,
+                )
+            })
+            .collect::<Vec<_>>();
+        let mut ledger = PlanLedger {
+            full_capture: true,
+            ..PlanLedger::default()
+        };
+        retain_plan_candidates(&mut ledger, &plans, Some(&before), &binding);
+        assert_eq!(ledger.entries.len(), FULL_CAPTURE_RECORD_LIMIT);
+        assert_eq!(ledger.order.front(), Some(&1));
+        assert_eq!(
+            ledger.order.back(),
+            Some(&(FULL_CAPTURE_RECORD_LIMIT as u64))
+        );
+        assert_eq!(
+            ledger.observed_candidates,
+            (FULL_CAPTURE_RECORD_LIMIT + 1) as u64
+        );
+        assert!(ledger.truncated);
+    }
+
     fn canonical_media_playlist() -> &'static str {
         concat!(
             "#EXTM3U\n",
@@ -4253,6 +5543,7 @@ mod pure_helper_tests {
             selected_spans: selected_spans.clone(),
         }];
         let transfer = |index: usize| RangeTransferReport {
+            kind: Some("Video"),
             context_id: "c".repeat(96),
             reader_id: "d".repeat(96),
             session_id: "s".repeat(96),
@@ -4307,23 +5598,23 @@ mod pure_helper_tests {
             origin_range_transfers,
             player_range_transfers,
             plan_history_retention: PlanHistoryRetentionReport {
-                observed_matching_candidates: TRACKED_PLAN_LIMIT as u64,
-                internally_retained_records: TRACKED_PLAN_LIMIT,
-                internal_record_limit: TRACKED_PLAN_LIMIT,
+                observed_matching_candidates: 1,
+                internally_retained_records: 1,
+                internal_record_limit: FULL_CAPTURE_RECORD_LIMIT,
                 serialized_plan_records: 1,
-                serialization_record_limit: 1,
-                producer_history_limit: TRACKED_PLAN_LIMIT,
+                serialization_record_limit: FULL_CAPTURE_RECORD_LIMIT,
+                producer_history_limit: FULL_CAPTURE_RECORD_LIMIT,
                 truncated: false,
             },
             transfer_event_retention: TransferEventRetentionReport {
-                origin_recovery_range_events_observed: CAUSAL_EVENT_LIMIT as u64,
+                origin_recovery_range_events_observed: FULL_RANGE_EVENT_LIMIT as u64,
                 origin_witnesses_retained: 4,
-                origin_ring_limit: CAUSAL_EVENT_LIMIT,
-                origin_ring_truncated: true,
-                player_recovery_range_events_observed: CAUSAL_EVENT_LIMIT as u64,
+                origin_ring_limit: FULL_RANGE_EVENT_LIMIT,
+                origin_ring_truncated: false,
+                player_recovery_range_events_observed: FULL_RANGE_EVENT_LIMIT as u64,
                 player_witnesses_retained: 4,
-                player_ring_limit: CAUSAL_EVENT_LIMIT,
-                player_ring_truncated: true,
+                player_ring_limit: FULL_RANGE_EVENT_LIMIT,
+                player_ring_truncated: false,
             },
             logical_range_counts: LogicalRangeCounts {
                 requested_resource_ranges: 64,
@@ -4337,7 +5628,7 @@ mod pure_helper_tests {
                 requested_resource_ranges: 64,
                 readable_resource_ranges: 32,
                 deferred_resource_ranges: 32,
-                recent_plans: (0..TRACKED_PLAN_LIMIT)
+                recent_plans: (0..FULL_CAPTURE_RECORD_LIMIT)
                     .map(|_| CoordinatorPlanSummaryReport {
                         plan_id: u64::MAX,
                         outcome: "Deferred",
@@ -4357,12 +5648,56 @@ mod pure_helper_tests {
                     })
                     .collect(),
                 projected_history_truncated: false,
-                source_history_completeness: "unknown",
+                source_history_completeness: "complete",
             },
             attribution: AttributionReport {
                 exclusive_attribution: "not_proven",
                 causal_faster_selection_claim: false,
             },
+            high_video_media_ingress_capture_status: "captured",
+            high_video_media_ingress_unavailable_reason: None,
+            first_recovery_high_video_media_ingress: Some(
+                FirstRecoveryHighVideoMediaIngressReport {
+                    resource_id: "r".repeat(96),
+                    range_start: u64::MAX,
+                    range_end_exclusive: u64::MAX,
+                    fragment_ordinal_zero_based: u64::MAX,
+                    media_start_seconds: f64::MAX,
+                    media_end_seconds: f64::MAX,
+                    request_observed_monotonic_seconds: Some(f64::MAX),
+                    handler_response_observed: true,
+                    handler_status_code: Some(u16::MAX),
+                    handler_headers_returned_monotonic_seconds: Some(f64::MAX),
+                    handler_headers_returned_semantics: "next_handler_response_returned; not_client_byte_receipt",
+                },
+            ),
+            avmetrics_rendition_switches: Some(AvmetricsRenditionSwitchesReport {
+                schema_version: 1,
+                clock: "CLOCK_MONOTONIC",
+                status: "s".repeat(64),
+                starts_count: u64::MAX,
+                completions_count: u64::MAX,
+                stream_error_count: u64::MAX,
+                source_truncated: true,
+                source_dropped_count: u64::MAX,
+                arm_projection_truncated: true,
+                arm_projection_dropped_count: u64::MAX,
+                events: (0..AVMETRICS_ARM_EVENT_LIMIT)
+                    .map(|_| AvmetricsRenditionSwitchEventReport {
+                        sequence: u64::MAX,
+                        kind: "switch_complete",
+                        media_time_seconds: Some(f64::MAX),
+                        callback_monotonic_seconds: Some(f64::MAX),
+                        from_bitrate_bps: Some(u64::MAX),
+                        to_bitrate_bps: Some(u64::MAX),
+                        from_width: Some(u32::MAX),
+                        from_height: Some(u32::MAX),
+                        to_width: Some(u32::MAX),
+                        to_height: Some(u32::MAX),
+                        did_succeed: Some(true),
+                    })
+                    .collect(),
+            }),
             first_recovery_high_origin_request: Some(RecoveryRangeRequest {
                 elapsed_ms: 1_000,
                 monotonic_seconds: Some(100.0),
@@ -4430,6 +5765,38 @@ mod pure_helper_tests {
             }),
             inconclusive_reason: Some("x".repeat(160)),
             retained_assessment_diagnostics: None,
+            probe_toggle: Some(ProbeToggleReport {
+                preparation_enabled: true,
+                probe_enabled: true,
+                attempts: u64::MAX,
+                successful_samples: u64::MAX,
+                first_attempt_monotonic_seconds: Some(f64::MAX),
+                first_successful_sample_monotonic_seconds: Some(f64::MAX),
+            }),
+            full_range_observations: Some(FullRangeObservationsReport {
+                origin: (0..FULL_RANGE_EVENT_LIMIT)
+                    .map(|index| FullRangeObservationReport {
+                        resource_id: "r".repeat(96),
+                        kind: "Video",
+                        range_start: if index == 0 { 0 } else { u64::MAX },
+                        range_end_exclusive: if index == 0 { 64 } else { u64::MAX },
+                        status_code: if index == 0 { 206 } else { u16::MAX },
+                        body_complete: Some(true),
+                        bytes_observed: Some(if index == 0 { 64 } else { u64::MAX }),
+                        request_started_monotonic_seconds: if index == 0 {
+                            101.0
+                        } else {
+                            f64::MAX
+                        },
+                        completed_monotonic_seconds: Some(if index == 0 {
+                            102.0
+                        } else {
+                            f64::MAX
+                        }),
+                    })
+                    .collect(),
+                player: Vec::new(),
+            }),
         };
 
         let encoded = serde_json::to_vec(&report).expect("bounded arm report serializes");
@@ -4446,8 +5813,69 @@ mod pure_helper_tests {
             value["coordinator_diagnostics"]["recent_plans"]
                 .as_array()
                 .map(Vec::len),
-            Some(TRACKED_PLAN_LIMIT)
+            Some(FULL_CAPTURE_RECORD_LIMIT)
         );
+        assert_eq!(
+            value["full_range_observations"]["origin"]
+                .as_array()
+                .unwrap()
+                .len(),
+            FULL_RANGE_EVENT_LIMIT
+        );
+        assert_eq!(
+            value["full_range_observations"]["player"]
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
+        assert_eq!(
+            value["transfer_event_retention"]["origin_recovery_range_events_observed"],
+            FULL_RANGE_EVENT_LIMIT as u64
+        );
+        assert_eq!(
+            value["transfer_event_retention"]["origin_witnesses_retained"],
+            value["origin_range_transfers"].as_array().unwrap().len()
+        );
+        assert_eq!(
+            value["transfer_event_retention"]["player_witnesses_retained"],
+            value["player_range_transfers"].as_array().unwrap().len()
+        );
+        let raw_keys = value["full_range_observations"]["origin"][0]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(
+            raw_keys,
+            std::collections::BTreeSet::from([
+                "resource_id",
+                "kind",
+                "range_start",
+                "range_end_exclusive",
+                "status_code",
+                "body_complete",
+                "bytes_observed",
+                "request_started_monotonic_seconds",
+                "completed_monotonic_seconds",
+            ])
+        );
+        let full_event = &value["full_range_observations"]["origin"][0];
+        let selected_event = &value["origin_range_transfers"][0];
+        for key in [
+            "resource_id",
+            "kind",
+            "range_start",
+            "range_end_exclusive",
+            "status_code",
+            "body_complete",
+            "bytes_observed",
+            "request_started_monotonic_seconds",
+            "completed_monotonic_seconds",
+        ] {
+            assert_eq!(full_event[key], selected_event[key]);
+        }
         assert_eq!(
             value["plans"][0]["initial_inspection"],
             serde_json::json!({"state": "Missing", "reason": "NotCached", "checked_bytes": 17})
@@ -4498,7 +5926,7 @@ mod pure_helper_tests {
         assert!(legacy_plan.get("initial_inspection").is_none());
         assert!(legacy_plan.get("final_inspection").is_none());
         assert!(
-            encoded.len() <= ARM_REPORT_LIMIT,
+            encoded.len() <= FULL_ARM_REPORT_LIMIT,
             "maximum bounded report serialized to {} bytes",
             encoded.len()
         );
@@ -4654,7 +6082,7 @@ mod pure_helper_tests {
     fn coordinator_diagnostics_distinguish_deferred_from_no_admission() {
         let before = test_before(100.0);
         let mut no_admission = HighPreparationObservation::default();
-        let no_admission_report = coordinator_diagnostics(&no_admission);
+        let no_admission_report = coordinator_diagnostics(&no_admission, false);
         assert_eq!(no_admission_report.admitted_plans, 0);
         assert_eq!(no_admission_report.deferred_plans, 0);
         assert!(no_admission_report.recent_plans.is_empty());
@@ -4664,7 +6092,7 @@ mod pure_helper_tests {
         deferred.defer_reason = Some(HighPreparationDeferReason::GlobalJobLimit);
         deferred.deferred_resource_ranges = 2;
         no_admission.plan_history.push(deferred);
-        let deferred_report = coordinator_diagnostics(&no_admission);
+        let deferred_report = coordinator_diagnostics(&no_admission, false);
         assert_eq!(deferred_report.admitted_plans, 0);
         assert_eq!(deferred_report.deferred_plans, 1);
         assert_eq!(deferred_report.recent_plans[0].outcome, "Deferred");
@@ -4691,6 +6119,26 @@ mod pure_helper_tests {
     }
 
     #[test]
+    fn full_coordinator_diagnostics_report_completeness_only_without_overflow() {
+        let before = test_before(100.0);
+        let mut observation = HighPreparationObservation {
+            plan_history: (0..38)
+                .map(|index| test_plan(&before, index + 1, HighPreparationPlanOutcome::Deferred, 1))
+                .collect(),
+            ..HighPreparationObservation::default()
+        };
+        let complete = coordinator_diagnostics(&observation, true);
+        assert_eq!(complete.recent_plans.len(), 38);
+        assert!(!complete.projected_history_truncated);
+        assert_eq!(complete.source_history_completeness, "complete");
+
+        observation.plan_history_overflowed = true;
+        let overflowed = coordinator_diagnostics(&observation, true);
+        assert!(overflowed.projected_history_truncated);
+        assert_eq!(overflowed.source_history_completeness, "incomplete");
+    }
+
+    #[test]
     fn coordinator_diagnostics_are_bounded_and_exclude_plan_identities() {
         let before = test_before(100.0);
         let observation = HighPreparationObservation {
@@ -4711,7 +6159,7 @@ mod pure_helper_tests {
             ..HighPreparationObservation::default()
         };
 
-        let diagnostic = coordinator_diagnostics(&observation);
+        let diagnostic = coordinator_diagnostics(&observation, false);
         let encoded = serde_json::to_vec(&diagnostic).expect("diagnostics serialize");
         assert_eq!(diagnostic.recent_plans.len(), TRACKED_PLAN_LIMIT);
         assert!(diagnostic.projected_history_truncated);
