@@ -215,7 +215,7 @@ following 和个人空间动态的单次候选解析最多使用 128 次上游 A
 原生回放验证需要允许 AVFoundation 系统服务访问；受限执行沙盒可能在媒体本身可正常播放时返回 `AVFoundationErrorDomain -11821`。遇到此错误时，先用同一缓存和探针在允许系统媒体服务访问的环境中对照验证，不要仅凭此错误修改媒体格式。
 
 ```bash
-LAN_PLAYBACK_URL='http://127.0.0.1:8080/hls/SESSION_ID/master.m3u8' \
+LAN_PLAYBACK_URL='http://127.0.0.1:38686/hls/SESSION_ID/master.m3u8' \
 LAN_PLAYBACK_DURATION_SECONDS=60 \
 LAN_PLAYBACK_DEADLINE_SECONDS=120 \
 just test-lan-playback
@@ -281,7 +281,7 @@ just build-cache-server
 "$HOME/Library/Application Support/TVOSNetPlayer/LocalBuild/bin/tvos-net-player-cache-server" \
   --Cache:RootPath /path/to/cache \
   --Cache:GrpcListenUrl http://0.0.0.0:50051 \
-  --Cache:MediaListenUrl http://0.0.0.0:8080
+  --Cache:MediaListenUrl http://0.0.0.0:38686
 ```
 
 `0.0.0.0`、`[::]`、`*` 和 `+` 都会尝试展开为 IPv4/IPv6 双栈 wildcard listener；如果系统不支持某个地址族，只要另一个地址族可用就会继续启动。如果只想暴露某个地址族或某个网卡，请改用具体 LAN IP。非 loopback gRPC listener 加上 LAN 可达的 media listener（或非 localhost/loopback 的 `Cache:PublicMediaBaseUri`）默认会发布 Bonjour `_tvos-net-player._tcp`，客户端可自动发现；如需关闭 discovery，设置 `--Cache:BonjourEnabled false`。

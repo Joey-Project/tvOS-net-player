@@ -86,7 +86,7 @@ impl Default for CacheServerOptions {
             server_name: "TVOS Net Player Cache".to_owned(),
             root_path: app_base_path.join("cache"),
             grpc_listen_url: "http://localhost:50051".to_owned(),
-            media_listen_url: "http://localhost:8080".to_owned(),
+            media_listen_url: "http://localhost:38686".to_owned(),
             public_media_base_uri: None,
             bonjour_enabled: true,
             task_state_path: state_path.join("tasks.json"),
@@ -937,6 +937,23 @@ impl std::error::Error for ConfigError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn media_listener_defaults_to_38686_and_accepts_explicit_8080() {
+        let defaults = CacheServerOptions::default();
+        assert_eq!("http://localhost:50051", defaults.grpc_listen_url);
+        assert_eq!("http://localhost:38686", defaults.media_listen_url);
+
+        let legacy_override = CacheServerOptions::from_args([
+            "--Cache:MediaListenUrl".to_owned(),
+            "http://localhost:8080".to_owned(),
+        ])
+        .expect("explicit legacy media port should parse");
+        legacy_override
+            .validate()
+            .expect("explicit legacy media port remains supported");
+        assert_eq!("http://localhost:8080", legacy_override.media_listen_url);
+    }
 
     #[test]
     fn parses_existing_cache_server_style_args() {
