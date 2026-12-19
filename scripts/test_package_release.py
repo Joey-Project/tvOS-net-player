@@ -49,6 +49,16 @@ class PackageReleaseTests(unittest.TestCase):
             result = subprocess.run([str(SCRIPT), "app", str(app), temp, "arm64", "macos"], capture_output=True)
             self.assertIn(b"embedded provisioning profile", result.stderr)
 
+    def test_rejects_symlink_named_as_embedded_provisioning_profile(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            app = root / "bad.app"
+            app.mkdir()
+            (app / "embedded.mobileprovision").symlink_to("missing-target")
+            result = subprocess.run([str(SCRIPT), "app", str(app), temp, "arm64", "macos"], capture_output=True)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn(b"embedded provisioning profile", result.stderr)
+
     def test_rejects_unsupported_target_and_missing_payload(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             result = subprocess.run([str(SCRIPT), "app", temp, temp, "arm64", "ios"], capture_output=True)

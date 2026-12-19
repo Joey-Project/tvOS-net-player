@@ -16,7 +16,10 @@ esac
 
 if [[ "$kind" == app ]]; then
   [[ -d "$payload" && "$payload" == *.app ]] || { echo "app payload must be an .app bundle" >&2; exit 1; }
-  if find "$payload" -type f \( -name embedded.mobileprovision -o -name embedded.provisionprofile \) -print -quit | grep -q .; then
+  if ! provisioning_path="$(find "$payload" \( -name embedded.mobileprovision -o -name embedded.provisionprofile \) -print -quit 2>/dev/null)"; then
+    echo "unable to inspect app for embedded provisioning profiles" >&2; exit 1
+  fi
+  if [[ -n "$provisioning_path" ]]; then
     echo "preview app contains an embedded provisioning profile" >&2; exit 1
   fi
   if [[ -f "$payload/Contents/Info.plist" ]]; then
