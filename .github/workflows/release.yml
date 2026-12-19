@@ -1,0 +1,167 @@
+name: Preview release
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/release.yml'
+      - 'scripts/package-release.sh'
+      - 'scripts/test_package_release.py'
+      - 'scripts/build.sh'
+      - 'scripts/build-macos.sh'
+      - 'CacheServer/RustCacheServer/**'
+      - 'TVOSNetPlayer.xcodeproj/**'
+      - 'MacOSNetPlayer/**'
+      - 'TVOSNetPlayer/**'
+      - 'Sources/**'
+      - 'Package.swift'
+      - 'Package.resolved'
+      - 'Cargo.lock'
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish an already-existing vN.N.N-preview.N tag as a prerelease
+        required: true
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: Package ${{ matrix.target }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: macos-app-arm64
+            runner: macos-26
+            kind: macos-app
+          - target: macos-app-x86_64
+            # GitHub-hosted Intel runner; older actionlint versions do not know this label.
+            runner: macos-26-intel
+            kind: macos-app
+          - target: tvos-device-arm64
+            runner: macos-26
+            kind: tvos-device
+          - target: tvos-simulator-arm64
+            runner: macos-26
+            kind: tvos-simulator
+          - target: cache-server-macos-arm64
+            runner: macos-26
+            kind: server
+          - target: cache-server-macos-x86_64
+            runner: macos-26-intel
+            kind: server
+          - target: cache-server-linux-arm64
+            runner: ubuntu-24.04-arm
+            kind: server
+          - target: cache-server-linux-x86_64
+            runner: ubuntu-24.04
+            kind: server
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build and package
+        env:
+          TARGET_KIND: ${{ matrix.kind }}
+        run: |
+          set -euo pipefail
+          mkdir -p release-output
+          case "$TARGET_KIND" in
+            macos-app)
+              arch="$(uname -m)"
+              [[ "$arch" == arm64 || "$arch" == x86_64 ]]
+              CI=true LOCAL_BUILD_MODE=isolated CONFIGURATION=Release MACOS_DESTINATION="platform=macOS,arch=$arch" DERIVED_DATA_PATH="$RUNNER_TEMP/DerivedData" scripts/build-macos.sh
+              app="$RUNNER_TEMP/DerivedData/Build/Products/Release/MacOSNetPlayer.app"
+              scripts/package-release.sh app "$app" release-output "$arch" macos
+              ;;
+            tvos-device|tvos-simulator)
+              if [[ "$TARGET_KIND" == tvos-device ]]; then
+                destination='generic/platform=tvOS'; suffix=device
+              else
+                destination='generic/platform=tvOS Simulator'; suffix=simulator
+              fi
+              CI=true CONFIGURATION=Release SCHEME=TVOSNetPlayer TVOS_SIMULATOR_DESTINATION="$destination" DERIVED_DATA_PATH="$RUNNER_TEMP/DerivedData" scripts/build.sh
+              sdk=appletvos
+              if [[ "$suffix" == simulator ]]; then sdk=appletvsimulator; fi
+              app="$RUNNER_TEMP/DerivedData/Build/Products/Release-$sdk/TVOSNetPlayer.app"
+              scripts/package-release.sh app "$app" release-output arm64 "tvos-$suffix"
+              ;;
+            server)
+              cargo build --locked --release --target-dir "$RUNNER_TEMP/cargo-target" --manifest-path CacheServer/RustCacheServer/Cargo.toml --package tvos-net-player-cache-server
+              scripts/package-release.sh server "$RUNNER_TEMP/cargo-target/release/tvos-net-player-cache-server" release-output "$(uname -m | sed 's/aarch64/arm64/; s/amd64/x86_64/')" "$( [[ "$(uname -s)" == Darwin ]] && echo macos || echo linux )"
+              ;;
+            *) exit 2 ;;
+          esac
+      - uses: actions/upload-artifact@v4
+        with:
+          name: preview-${{ matrix.target }}
+          path: release-output/*
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    if: github.event_name == 'workflow_dispatch' && inputs.publish == true && github.ref_type == 'tag'
+    needs: package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Validate source tag
+        env:
+          REF: ${{ github.ref }}
+          EVENT_SHA: ${{ github.sha }}
+          REPOSITORY: ${{ github.repository }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          [[ "$REF" =~ ^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+-preview\.[0-9]+$ ]]
+          git init source
+          cd source
+          git remote add origin "https://github.com/$REPOSITORY.git"
+          git fetch --no-tags origin "$REF:$REF" "refs/heads/$DEFAULT_BRANCH:refs/remotes/origin/$DEFAULT_BRANCH"
+          tag_commit="$(git rev-parse "$REF^{commit}")"
+          [[ "$tag_commit" == "$EVENT_SHA" ]]
+          git merge-base --is-ancestor "$tag_commit" "refs/remotes/origin/$DEFAULT_BRANCH"
+      - name: Download and validate all preview artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: preview-*
+          path: dist
+          merge-multiple: true
+      - name: Verify exact package set and checksums
+        run: |
+          set -euo pipefail
+          expected=(MacOSNetPlayer-macos-arm64-unsigned.zip MacOSNetPlayer-macos-x86_64-unsigned.zip TVOSNetPlayer-tvos-device-arm64-unsigned.zip TVOSNetPlayer-tvos-simulator-arm64-unsigned.zip tvos-net-player-cache-server-macos-arm64.tar.gz tvos-net-player-cache-server-macos-x86_64.tar.gz tvos-net-player-cache-server-linux-arm64.tar.gz tvos-net-player-cache-server-linux-x86_64.tar.gz)
+          for name in "${expected[@]}"; do test -s "dist/$name"; done
+          test "$(find dist -maxdepth 1 -type f | wc -l | tr -d ' ')" -eq 8
+          (cd dist && shasum -a 256 "${expected[@]}" > SHA256SUMS && shasum -a 256 -c SHA256SUMS)
+      - name: Create draft prerelease, verify upload, then publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF: ${{ github.ref }}
+          EVENT_SHA: ${{ github.sha }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          tag="${REF#refs/tags/}"
+          assets=(dist/MacOSNetPlayer-macos-arm64-unsigned.zip dist/MacOSNetPlayer-macos-x86_64-unsigned.zip dist/TVOSNetPlayer-tvos-device-arm64-unsigned.zip dist/TVOSNetPlayer-tvos-simulator-arm64-unsigned.zip dist/tvos-net-player-cache-server-macos-arm64.tar.gz dist/tvos-net-player-cache-server-macos-x86_64.tar.gz dist/tvos-net-player-cache-server-linux-arm64.tar.gz dist/tvos-net-player-cache-server-linux-x86_64.tar.gz dist/SHA256SUMS)
+          verify_release_ref() {
+            local tag_commit
+            git -C source fetch --no-tags origin "$REF:$REF" "refs/heads/$DEFAULT_BRANCH:refs/remotes/origin/$DEFAULT_BRANCH"
+            tag_commit="$(git -C source rev-parse "$REF^{commit}")"
+            [[ "$tag_commit" == "$EVENT_SHA" ]]
+            git -C source merge-base --is-ancestor "$tag_commit" "refs/remotes/origin/$DEFAULT_BRANCH"
+          }
+          verify_release_ref
+          gh release create "$tag" "${assets[@]}" --repo "$GITHUB_REPOSITORY" --draft --prerelease --verify-tag --title "$tag" --notes "Unsigned previews, not production installers. Use the release guide for signing and platform requirements: https://github.com/$GITHUB_REPOSITORY/blob/$tag/docs/RELEASING.md"
+          gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets --jq '[.assets[].name] | sort' > uploaded.json
+          expected='["MacOSNetPlayer-macos-arm64-unsigned.zip","MacOSNetPlayer-macos-x86_64-unsigned.zip","SHA256SUMS","TVOSNetPlayer-tvos-device-arm64-unsigned.zip","TVOSNetPlayer-tvos-simulator-arm64-unsigned.zip","tvos-net-player-cache-server-linux-arm64.tar.gz","tvos-net-player-cache-server-linux-x86_64.tar.gz","tvos-net-player-cache-server-macos-arm64.tar.gz","tvos-net-player-cache-server-macos-x86_64.tar.gz"]'
+          printf '%s\n' "$expected" | diff -u - uploaded.json
+          verify_release_ref
+          gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false

@@ -222,7 +222,7 @@ Runtime shape:
 
 - The canonical proto lives under `Sources/TVOSNetPlayerCacheClient/Protos/tvos_net_player/v1/cache_control.proto` so the Swift package plugin and Rust server build share one schema source.
 - gRPC services are hosted by `tonic` and generated from `Sources/TVOSNetPlayerCacheClient/Protos/tvos_net_player/v1/cache_control.proto`.
-- The server uses separate cleartext listeners by default: `http://localhost:50051` for gRPC/h2c and `http://localhost:8080` for HTTP media.
+- The server uses separate cleartext listeners by default: `http://localhost:50051` for gRPC/h2c and `http://localhost:38686` for HTTP media.
 - LAN exposure is explicit: bind `Cache:GrpcListenUrl` and `Cache:MediaListenUrl` to `0.0.0.0` or a specific LAN address only on a trusted network. Wildcard hosts (`0.0.0.0`, `[::]`, `*`, and `+`) try to open both IPv4 and IPv6 listeners, and continue when one address family is unavailable but the other is bound; use a concrete LAN IP to restrict address family or interface. Bonjour advertises all host LAN addresses for wildcard gRPC listeners, but a concrete LAN IP listener advertises only that IP. Bonjour stays disabled unless playback media is also reachable through the LAN media listener or a configured public media base URI. The first slice does not implement authentication.
 - Destructive library deletion is opt-in with `Cache:AllowLibraryItemDelete=true` and otherwise returns `permission_denied`.
 - `Cache:GrpcListenUrl` and `Cache:MediaListenUrl` must use `http://` in this slice. TLS should be added explicitly later rather than accepting an `https://` URL that the server does not actually serve.
@@ -243,7 +243,7 @@ Configuration:
 - `Cache:RootPath`: local cache directory. Defaults to `cache` under the app base directory.
 - `Cache:ServerName`: friendly server name returned by `ServerService.GetServerInfo`.
 - `Cache:GrpcListenUrl`: gRPC listen URL. Defaults to `http://localhost:50051`.
-- `Cache:MediaListenUrl`: HTTP media listen URL. Defaults to `http://localhost:8080`.
+- `Cache:MediaListenUrl`: HTTP media listen URL. Defaults to `http://localhost:38686`. Existing deployments can continue to set an explicit port such as `8080`.
 - `Cache:PublicMediaBaseUri`: optional public base URL for playback URLs when the server sits behind a proxy. It must be an absolute HTTP(S) URL without userinfo, query, or fragment and cannot exceed 2 KiB.
 - `Cache:BonjourEnabled`: enables Bonjour/mDNS publication when both the control-plane gRPC endpoint and media playback endpoint are LAN-reachable. Defaults to `true`, but the default `localhost` listeners are intentionally not advertised; bind both `Cache:GrpcListenUrl` and `Cache:MediaListenUrl` to `0.0.0.0`, `[::]`, or trusted LAN IPs, or configure a non-localhost `Cache:PublicMediaBaseUri` for playback. Wildcard listeners publish automatically detected LAN addresses; concrete LAN IP listeners publish only that configured IP.
 - `Cache:TaskStatePath`: JSON task snapshot path. Defaults to `cache-server-state/tasks.json` next to the server executable.

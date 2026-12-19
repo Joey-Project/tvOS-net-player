@@ -414,7 +414,7 @@ struct ContentView: View {
     private var manualStreamControls: some View {
         GroupBox {
             VStack(alignment: .leading, spacing: 10) {
-                TextField("http://192.168.1.10:8080/video.mp4", text: $model.streamURLText)
+                TextField("http://192.168.1.10:38686/video.mp4", text: $model.streamURLText)
                     .textFieldStyle(.roundedBorder)
                     .onSubmit(loadManualStream)
 
