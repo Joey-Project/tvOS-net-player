@@ -14,6 +14,8 @@
 
 ## 本地环境
 
+预览版发布方式、归档内容及签名和设备安装限制见[发布说明](docs/RELEASING.md)。预览包只有在 GitHub Releases 页面实际发布后才可下载；tvOS 设备包不是可直接安装的应用。
+
 - Xcode 26 或更新版本。
 - Rust 1.95.0 toolchain with `rustfmt` and `clippy`; `rust-toolchain.toml` pins this for Cargo/rustup.
 - `ffmpeg` 可执行文件；真实 Bilibili task worker 会调用 BBDown Rust core 下载媒体，需要合并音视频流时再用 `ffmpeg` remux。audio-only 输出保留可播放的 `.m4a`。
