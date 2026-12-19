@@ -3870,7 +3870,8 @@ fn default_selection_for_input(input: &Input) -> Option<Selection> {
         | Input::SpaceDynamic(_)
         | Input::RelatedRecommendations(_)
         | Input::History
-        | Input::WatchLater => Some(Selection::Latest),
+        | Input::WatchLater
+        | Input::VideoSearch { .. } => Some(Selection::Latest),
         Input::Aid(_)
         | Input::Bvid(_)
         | Input::Episode(_)
@@ -3907,7 +3908,8 @@ fn resolve_selection_for_input(
         | Input::SpaceDynamic(_)
         | Input::RelatedRecommendations(_)
         | Input::History
-        | Input::WatchLater => {
+        | Input::WatchLater
+        | Input::VideoSearch { .. } => {
             bounded_resolve_selection(candidate_window.truncation_probe_limit).map(Some)
         }
         Input::ShortLink(_) => Ok(None),
@@ -5205,6 +5207,7 @@ fn collection_kind_name(kind: &VideoCollectionKind) -> &'static str {
         VideoCollectionKind::RelatedRecommendation => "related_recommendation",
         VideoCollectionKind::History => "history",
         VideoCollectionKind::WatchLater => "watch_later",
+        VideoCollectionKind::Search => "search",
     }
 }
 
@@ -12537,6 +12540,7 @@ mod tests {
                     main_episode_count: 1,
                     areas: Vec::new(),
                     tags: Vec::new(),
+                    episode_groups: Vec::new(),
                     episodes: vec![episode.clone()],
                 },
                 selected_episodes: vec![episode],

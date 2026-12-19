@@ -270,7 +270,7 @@ mod tests {
             .insert("host", authority.parse().unwrap());
 
         assert_eq!(
-            "http://localhost:8080/resources/subtitle_one",
+            "http://localhost:38686/resources/subtitle_one",
             factory.create_task_resource(&request, "subtitle_one")
         );
     }
