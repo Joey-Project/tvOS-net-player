@@ -2546,6 +2546,10 @@ public final class BilibiliTaskViewModel: ObservableObject {
                 return false
             }
 
+            guard !Task.isCancelled || !requiresExplicitCandidateSelection else {
+                discardStaleResolveSubmission(statusMessage: "Season selection cancelled.")
+                return false
+            }
             guard currentSubmissionMatches(source: source, options: options) else {
                 discardStaleResolveSubmission()
                 return false
@@ -2577,6 +2581,10 @@ public final class BilibiliTaskViewModel: ObservableObject {
                 return false
             }
 
+            guard !Task.isCancelled || !requiresExplicitCandidateSelection else {
+                discardStaleResolveSubmission(statusMessage: "Season selection cancelled.")
+                return false
+            }
             guard currentSubmissionMatches(source: source, options: options) else {
                 discardStaleResolveSubmission()
                 return false
@@ -3703,6 +3711,7 @@ public final class BilibiliTaskViewModel: ObservableObject {
                 return
             }
 
+            requiresExplicitCandidateSelection = false
             resumptionStore?.forget()
             if let serverID = activeServerID,
                 let identity = resumptionTaskIdentity(endpoint: endpoint, serverID: serverID, taskID: task.id)

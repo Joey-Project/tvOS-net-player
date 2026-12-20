@@ -21,6 +21,12 @@ struct ContentView: View {
     @State private var isMediaDirectorySettingsPresented = false
     @State private var mediaDirectorySettingsSheetEndpoint: CacheServerEndpoint?
     @State private var presentedPgcBrowseList: PgcBrowseList?
+    @State private var pgcBrowsePresentationID = UUID()
+    @State private var pgcResolutionTask: Task<Void, Never>?
+    @State private var pgcResolutionPresentationID: UUID?
+    @State private var pgcResolutionEndpoint: CacheServerEndpoint?
+    @State private var failedPgcSeason: BilibiliPgcTitle?
+    @State private var pgcSeasonResolutionError: String?
     @FocusState private var focusedPgcSeasonID: UInt64?
     @State private var isAutoDiscoveryConnecting = false
     @State private var failedAutoDiscoveryServerIDs: Set<String> = []
@@ -76,10 +82,8 @@ struct ContentView: View {
             }
         }
         .onChange(of: cacheModel.bilibiliPgcBrowseEndpoint) { _, endpoint in
+            closePgcBrowseList()
             pgcBrowseModel.useSupportedEndpoint(endpoint)
-            if endpoint == nil {
-                presentedPgcBrowseList = nil
-            }
         }
         .onChange(of: cacheModel.items) { _, _ in
             selectFirstCacheItemIfNeeded()
@@ -143,7 +147,7 @@ struct ContentView: View {
                 }
             }
         }
-        .sheet(item: $presentedPgcBrowseList) { list in
+        .sheet(item: $presentedPgcBrowseList, onDismiss: invalidatePgcResolution) { list in
             switch list {
             case .animeTimetable:
                 animeTimetableSheet
@@ -169,21 +173,55 @@ struct ContentView: View {
 
     private func presentPgcBrowseList(_ list: PgcBrowseList) {
         guard let endpoint = cacheModel.bilibiliPgcBrowseEndpoint else { return }
+        invalidatePgcResolution()
+        pgcBrowsePresentationID = UUID()
         pgcBrowseModel.useSupportedEndpoint(endpoint)
         presentedPgcBrowseList = list
     }
 
     private func selectPgcTitle(_ title: BilibiliPgcTitle) {
-        guard let endpoint = cacheModel.bilibiliPgcBrowseEndpoint else { return }
-        Task {
+        guard let endpoint = cacheModel.bilibiliPgcBrowseEndpoint,
+            presentedPgcBrowseList != nil
+        else { return }
+        invalidatePgcResolution()
+        let presentationID = pgcBrowsePresentationID
+        pgcResolutionPresentationID = presentationID
+        pgcResolutionEndpoint = endpoint
+        failedPgcSeason = nil
+        pgcSeasonResolutionError = nil
+        pgcResolutionTask = Task {
             let prepared = await bilibiliModel.resolvePgcSeason(
                 seasonID: title.seasonID,
                 serverAddressText: endpoint.displayAddress
             )
+            guard !Task.isCancelled,
+                pgcResolutionPresentationID == presentationID,
+                pgcBrowsePresentationID == presentationID,
+                pgcResolutionEndpoint == endpoint,
+                cacheModel.bilibiliPgcBrowseEndpoint == endpoint,
+                presentedPgcBrowseList != nil
+            else { return }
             if prepared {
-                presentedPgcBrowseList = nil
+                closePgcBrowseList()
+            } else {
+                failedPgcSeason = title
+                pgcSeasonResolutionError = bilibiliModel.errorMessage ?? "Could not resolve this season."
             }
         }
+    }
+
+    private func invalidatePgcResolution() {
+        pgcResolutionTask?.cancel()
+        pgcResolutionTask = nil
+        pgcResolutionPresentationID = nil
+        pgcResolutionEndpoint = nil
+        failedPgcSeason = nil
+        pgcSeasonResolutionError = nil
+    }
+
+    private func closePgcBrowseList() {
+        invalidatePgcResolution()
+        presentedPgcBrowseList = nil
     }
 
     private var animeTimetableSheet: some View {
@@ -191,6 +229,12 @@ struct ContentView: View {
             List {
                 if bilibiliModel.isResolving {
                     ProgressView("Resolving selected season")
+                }
+                if let title = failedPgcSeason, let errorMessage = pgcSeasonResolutionError {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(errorMessage).foregroundStyle(.red)
+                        Button("Retry \(title.title)") { selectPgcTitle(title) }
+                    }
                 }
                 if let errorMessage = pgcBrowseModel.animeErrorMessage {
                     VStack(alignment: .leading, spacing: 8) {
@@ -230,7 +274,7 @@ struct ContentView: View {
             .navigationTitle("Anime Timetable")
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { presentedPgcBrowseList = nil }
+                    Button("Done") { closePgcBrowseList() }
                 }
             }
         }
@@ -243,6 +287,12 @@ struct ContentView: View {
             List {
                 if bilibiliModel.isResolving {
                     ProgressView("Resolving selected season")
+                }
+                if let title = failedPgcSeason, let errorMessage = pgcSeasonResolutionError {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(errorMessage).foregroundStyle(.red)
+                        Button("Retry \(title.title)") { selectPgcTitle(title) }
+                    }
                 }
                 if pgcBrowseModel.isLoadingMovies && pgcBrowseModel.movieTitles.isEmpty {
                     ProgressView("Loading movies")
@@ -302,7 +352,7 @@ struct ContentView: View {
             .navigationTitle("Movie Index")
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { presentedPgcBrowseList = nil }
+                    Button("Done") { closePgcBrowseList() }
                 }
             }
         }

@@ -191,8 +191,7 @@ public final class BilibiliPgcBrowseViewModel: ObservableObject {
     private func validatedNextMoviePage(_ page: UInt32?, after requestedPage: UInt32) -> UInt32? {
         guard let page,
             page > requestedPage,
-            !requestedMoviePages.contains(page),
-            requestedMoviePages.count < Self.maximumMoviePages
+            !requestedMoviePages.contains(page)
         else {
             return nil
         }

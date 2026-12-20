@@ -1721,6 +1721,69 @@ final class BilibiliTaskViewModelTests: XCTestCase {
         XCTAssertTrue(v2TaskRequests.isEmpty)
     }
 
+    func testCancelledPgcSeasonDoesNotInstallLateCandidates() async {
+        let source = "https://www.bilibili.com/bangumi/play/ss12345"
+        let client = FakeBilibiliCacheControlClient(createResponses: [], suspendsResolveResponses: true)
+        let model = BilibiliTaskViewModel(clientFactory: { _ in client })
+        let selection = Task {
+            await model.resolvePgcSeason(seasonID: 12345, serverAddressText: "mac-mini.local:50051")
+        }
+        await client.waitForResolveRequestCount(1)
+        selection.cancel()
+        await client.completeNextResolve(with: .success(.fixture(source: source)))
+        let didResolve = await selection.value
+
+        XCTAssertFalse(didResolve)
+        XCTAssertFalse(model.isResolving)
+        XCTAssertFalse(model.isWaitingForCandidateSelection)
+        XCTAssertTrue(model.resolvedCandidates.isEmpty)
+        XCTAssertNil(model.errorMessage)
+        XCTAssertNil(model.currentTask)
+    }
+
+    func testResolvePgcSeasonSingleCandidateRetryKeepsExplicitSelectionIdentity() async throws {
+        let source = "https://www.bilibili.com/bangumi/play/ss12345"
+        let candidate = BilibiliResolvedCandidate.fixture(
+            selectionID: "episode:intended",
+            title: "Episode 1",
+            index: 1
+        )
+        let client = FakeBilibiliCacheControlClient(
+            resolveResponses: [
+                .success(
+                    .fixture(
+                        source: source, title: "Season", candidates: [candidate], defaultSelectionID: "episode:intended"
+                    )),
+                .success(
+                    .fixture(
+                        source: source, title: "Season refreshed", candidates: [candidate],
+                        defaultSelectionID: "episode:intended")),
+            ],
+            createResponses: [
+                .success(.fixture(source: source, state: "TASK_STATE_FAILED")),
+                .success(.fixture(source: source, state: "TASK_STATE_PREPARING")),
+            ]
+        )
+        let model = BilibiliTaskViewModel(sourceText: "stale input", clientFactory: { _ in client })
+
+        let didResolve = await model.resolvePgcSeason(seasonID: 12345, serverAddressText: "mac-mini.local:50051")
+        XCTAssertTrue(didResolve)
+        XCTAssertTrue(model.isWaitingForCandidateSelection)
+        XCTAssertTrue(model.canSubmit)
+        model.chooseCandidate(try XCTUnwrap(model.resolvedCandidates.first))
+        await model.submit(serverAddressText: "mac-mini.local:50051")
+
+        XCTAssertEqual(model.currentTask?.state, "TASK_STATE_FAILED")
+        XCTAssertTrue(model.canSubmit)
+        await model.retry(serverAddressText: "mac-mini.local:50051")
+
+        let created = await client.createdRequestsSnapshot()
+        XCTAssertEqual(created.count, 2)
+        XCTAssertEqual(created.map(\.selectionID), ["episode:intended", "episode:intended"])
+        XCTAssertEqual(created.map(\.urlOrID), [source, source])
+        XCTAssertEqual(model.currentTask?.state, "TASK_STATE_PREPARING")
+    }
+
     func testReResolveDownloadIgnoresInvalidPlaybackCodec() async {
         let client = FakeBilibiliCacheControlClient(
             resolveResponses: [

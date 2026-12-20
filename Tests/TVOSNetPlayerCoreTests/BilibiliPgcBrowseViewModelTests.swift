@@ -122,6 +122,36 @@ final class BilibiliPgcBrowseViewModelTests: XCTestCase {
         XCTAssertEqual(requestedPages, [1, 2, 2])
     }
 
+    func testMoviePageLimitRetainsValidContinuationButDoesNotRequestBeyondLimit() async throws {
+        let pages: [UInt32: [Result<BilibiliMoviePage, FakePgcBrowseError>]] = Dictionary(
+            uniqueKeysWithValues: (1...BilibiliPgcBrowseViewModel.maximumMoviePages).map { page in
+                let nextPage = UInt32(page + 1)
+                return (
+                    UInt32(page),
+                    [
+                        .success(BilibiliMoviePage(titles: [], nextPage: nextPage))
+                    ]
+                )
+            }
+        )
+        let client = FakePgcBrowseClient(moviePages: pages)
+        let model = BilibiliPgcBrowseViewModel(clientFactory: { _ in client })
+        model.useSupportedEndpoint(try XCTUnwrap(CacheServerEndpoint.normalized(from: "cache.local")))
+
+        await model.loadMovies()
+        for _ in 1..<BilibiliPgcBrowseViewModel.maximumMoviePages {
+            await model.loadMoreMovies()
+        }
+        await model.loadMoreMovies()
+
+        XCTAssertTrue(model.hasReachedMoviePageLimit)
+        XCTAssertFalse(model.hasMoreMovies)
+        XCTAssertFalse(model.canLoadMoreMovies)
+        let requestedPages = await client.moviePageRequestsSnapshot()
+        XCTAssertEqual(requestedPages.count, BilibiliPgcBrowseViewModel.maximumMoviePages)
+        XCTAssertEqual(requestedPages.last, UInt32(BilibiliPgcBrowseViewModel.maximumMoviePages))
+    }
+
     func testStaleAnimeResponseIsIgnoredAfterSupportedEndpointClears() async throws {
         let day = BilibiliAnimeTimetableDay(
             date: "Today",
