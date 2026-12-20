@@ -299,7 +299,9 @@ just build-cache-server
 
 也可添加 `--Cache:LanMediaBrowseRoot "/Volumes/Home NAS"`，允许可信 LAN 上的客户端在 **Media Folders** 里添加或移除这个父目录下的媒体目录。可重复指定父目录；不配置时不开放远端设置。设置存于服务端，不需要每台电视分别添加。这个入口不鉴别 LAN 用户，任何能访问该 gRPC 接口的 LAN 客户端都可以修改，**不要通过公开的反向代理暴露设置 RPC**。启动参数直接指定的媒体目录仍由 Mac mini 管理。
 
-额外目录只列出后缀为 `.mp4`、`.m4v`、`.mov` 和 `.m4a` 的文件，并遵守 `Cache:AllowedExtensions`；不检查文件内容，也不会跟随目录内的软链接。播放直接读取原片，不会把原片复制进缓存；服务端下载和自动清理仍只使用可写缓存，额外目录里的原片也不能从客户端删除。路径暂时不存在时跳过，恢复后可刷新重试。
+额外目录按后缀列出常见音视频文件，例如 `.mp4`、`.mov`、`.mkv`、`.webm`、`.avi`、`.ts`、`.ts2`、`.m2ts`、`.mp3`、`.m4a`、`.wav`、`.flac` 和 `.opus`。后缀不区分大小写；显式设置 `Cache:AllowedExtensions` 可以缩小这个范围，不能把字幕或播放列表纳入只读目录。不检查文件内容、不跟随目录内的软链接。
+
+播放直接读取原片，不会复制或转码。能在列表中看到文件，不代表当前设备能解码它。服务端下载和自动清理仍只使用可写缓存，额外目录里的原片不能从客户端删除。路径暂时不存在时跳过，恢复后可刷新重试。
 
 当前 server 只支持 cleartext `http://` listener；认证和 TLS 是后续工作。Rust server 默认启动真实 Bilibili worker：worker 消费已提交的 task，调用 pin 到指定 commit 的 `bbdown-core`，把选中的多项结果下载到 cache root 下的 `Bilibili/`，按需 mux，并把可播放输出映射成独立的 library item ID。高频 progress 更新会通过内存状态和 watch 事件暴露，不逐次强制写盘；BBDown core 当前没有逐 chunk callback，所以真实下载中的 progress 是 coarse-grained 阶段状态。tvOS/macOS 客户端可以展示 cache root 容量，并把 completed Bilibili HLS 项标记为 offline HLS；可见 local cache/离线 HLS 库项删除默认关闭，需要显式设置 `--Cache:AllowLibraryItemDelete true` 后 server 才声明能力，客户端才显示删除入口。只在 loopback 或可信受控 LAN 上开启删除能力，例如：
 

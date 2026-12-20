@@ -34,6 +34,8 @@ pub struct CacheServerOptions {
     pub task_retention_max_terminal_tasks: usize,
     pub task_retention_terminal_age_days: u64,
     pub allowed_extensions: Vec<String>,
+    /// Optional narrowing applied to read-only media roots when explicitly set by CLI.
+    pub import_allowed_extensions: Option<Vec<String>>,
     pub allow_library_item_delete: bool,
     pub hls_cache_max_bytes: u64,
     pub hls_cache_high_watermark_percent: u8,
@@ -103,6 +105,7 @@ impl Default for CacheServerOptions {
                 ".mov".to_owned(),
                 ".m4a".to_owned(),
             ],
+            import_allowed_extensions: None,
             allow_library_item_delete: false,
             hls_cache_max_bytes: DEFAULT_HLS_CACHE_MAX_BYTES,
             hls_cache_high_watermark_percent: 90,
@@ -486,12 +489,14 @@ impl CacheServerOptions {
                 })?;
             }
             "Cache:AllowedExtensions" => {
-                self.allowed_extensions = value
+                let extensions: Vec<String> = value
                     .split(',')
                     .map(str::trim)
                     .filter(|extension| !extension.is_empty())
                     .map(ToOwned::to_owned)
                     .collect();
+                self.allowed_extensions = extensions.clone();
+                self.import_allowed_extensions = Some(extensions);
             }
             "Cache:AllowLibraryItemDelete" => self.allow_library_item_delete = parse_bool(&value)?,
             "Cache:AllowBilibiliLoginSessions" => {

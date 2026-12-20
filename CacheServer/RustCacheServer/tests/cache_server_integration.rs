@@ -377,6 +377,79 @@ async fn discovers_multiple_read_only_media_roots_without_granting_mutation() {
 }
 
 #[tokio::test]
+#[cfg(target_os = "macos")]
+async fn read_only_imports_use_media_allowlist_mime_and_explicit_narrowing() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().join("Imports");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("Film.MKV"), b"matroska-bytes").unwrap();
+    std::fs::write(root.join("Transport.TS2"), b"transport-stream").unwrap();
+    std::fs::write(root.join("Song.MP3"), b"mpeg-audio").unwrap();
+    std::fs::write(root.join("Notes.txt"), b"not media").unwrap();
+    let server =
+        TestServer::start_with_options("127.0.0.1", vec![root.canonicalize().unwrap()]).await;
+    let channel = server.channel().await;
+    let mut library = LibraryServiceClient::new(channel);
+    let listed = library
+        .list_library_items(ListLibraryItemsRequest::default())
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(4, listed.items.len());
+    for (title, mime, bytes) in [
+        ("Film", "video/x-matroska", "matroska-bytes"),
+        ("Transport", "video/mp2t", "transport-stream"),
+        ("Song", "audio/mpeg", "mpeg-audio"),
+    ] {
+        let item = listed
+            .items
+            .iter()
+            .find(|item| item.title == title)
+            .unwrap();
+        let playback = library
+            .get_playback_source(GetPlaybackSourceRequest {
+                item_id: item.id.clone(),
+                variant_id: "original".to_owned(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        let response = reqwest::Client::new()
+            .get(&playback.uri)
+            .header(reqwest::header::RANGE, "bytes=0-2")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(StatusCode::PARTIAL_CONTENT, response.status());
+        assert_eq!(mime, response.headers()[reqwest::header::CONTENT_TYPE]);
+        assert_eq!(
+            format!("bytes 0-2/{0}", bytes.len()),
+            response.headers()[reqwest::header::CONTENT_RANGE]
+        );
+        assert_eq!(
+            &bytes.as_bytes()[..3],
+            response.bytes().await.unwrap().as_ref()
+        );
+    }
+
+    let narrowed =
+        TestServer::start_with_import_extension_override(root.clone(), vec!["mp3".to_owned()])
+            .await;
+    let page = LibraryServiceClient::new(narrowed.channel().await)
+        .list_library_items(ListLibraryItemsRequest::default())
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        vec!["Song"],
+        page.items
+            .iter()
+            .map(|item| item.title.clone())
+            .collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test]
 async fn configures_lan_media_directories_with_revision_and_base_restrictions() {
     let area = tempfile::tempdir().unwrap();
     let base = area.path().join("Allowed");
@@ -778,6 +851,26 @@ impl TestServer {
         read_only_media_dirs: Vec<PathBuf>,
         lan_media_browse_roots: Vec<PathBuf>,
     ) -> Self {
+        Self::start_with_import_override(
+            media_listen_host,
+            read_only_media_dirs,
+            lan_media_browse_roots,
+            None,
+        )
+        .await
+    }
+
+    async fn start_with_import_extension_override(root: PathBuf, extensions: Vec<String>) -> Self {
+        Self::start_with_import_override("127.0.0.1", vec![root], Vec::new(), Some(extensions))
+            .await
+    }
+
+    async fn start_with_import_override(
+        media_listen_host: &str,
+        read_only_media_dirs: Vec<PathBuf>,
+        lan_media_browse_roots: Vec<PathBuf>,
+        import_allowed_extensions: Option<Vec<String>>,
+    ) -> Self {
         let temp_root = tempfile::tempdir().unwrap();
         let root_path = temp_root.path().canonicalize().unwrap();
         let outside_root = tempfile::tempdir().unwrap();
@@ -795,6 +888,9 @@ impl TestServer {
         let media_listen_url = format!("http://{media_listen_host}:{media_port}");
         let media_url = format!("http://127.0.0.1:{media_port}");
         let mut allowed_extensions = CacheServerOptions::default().allowed_extensions;
+        if let Some(extensions) = &import_allowed_extensions {
+            allowed_extensions.clone_from(extensions);
+        }
         if !read_only_media_dirs.is_empty() {
             allowed_extensions.push(".txt".to_owned());
         }
@@ -807,6 +903,7 @@ impl TestServer {
             allow_library_item_delete: true,
             bilibili_worker_enabled: false,
             allowed_extensions,
+            import_allowed_extensions,
             read_only_media_dirs,
             lan_media_browse_roots,
             ..CacheServerOptions::default()

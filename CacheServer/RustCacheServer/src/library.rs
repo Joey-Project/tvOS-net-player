@@ -970,9 +970,11 @@ impl LocalMediaLibrary {
         };
 
         let extension = extension_with_dot(&full_candidate_path);
-        if !self.allowed_extensions().contains(&extension)
-            || (read_only && !matches!(extension.as_str(), ".mp4" | ".m4v" | ".mov" | ".m4a"))
-        {
+        if if read_only {
+            !self.import_extension_allowed(&extension)
+        } else {
+            !self.allowed_extensions().contains(&extension)
+        } {
             return None;
         }
 
@@ -1051,6 +1053,15 @@ impl LocalMediaLibrary {
                 continue;
             }
             let mut root_candidates = Vec::new();
+            let root_extensions = if read_only {
+                supported_import_extensions()
+                    .iter()
+                    .map(|(extension, _)| (*extension).to_owned())
+                    .filter(|extension| self.import_extension_allowed(extension))
+                    .collect::<Vec<_>>()
+            } else {
+                allowed_extensions.clone()
+            };
             let root = MediaScanRoot {
                 id: &root_id,
                 path: &root_path,
@@ -1064,7 +1075,7 @@ impl LocalMediaLibrary {
             let result = collect_media_candidates(
                 &root,
                 &root_path,
-                &allowed_extensions,
+                &root_extensions,
                 &search_text,
                 cancellation,
                 &mut root_candidates,
@@ -1140,6 +1151,25 @@ impl LocalMediaLibrary {
                 }
             })
             .collect()
+    }
+
+    fn import_extension_allowed(&self, extension: &str) -> bool {
+        supported_import_extensions()
+            .iter()
+            .any(|(supported, _)| *supported == extension)
+            && self
+                .options
+                .import_allowed_extensions
+                .as_ref()
+                .is_none_or(|extensions| {
+                    let extension = extension.trim_start_matches('.');
+                    extensions.iter().any(|candidate| {
+                        candidate
+                            .trim()
+                            .trim_start_matches('.')
+                            .eq_ignore_ascii_case(extension)
+                    })
+                })
     }
 }
 
@@ -1526,13 +1556,59 @@ fn extension_with_dot(path: &Path) -> String {
         .unwrap_or_default()
 }
 
+const fn supported_import_extensions() -> &'static [(&'static str, &'static str)] {
+    &[
+        (".mp4", "video/mp4"),
+        (".m4v", "video/x-m4v"),
+        (".mov", "video/quicktime"),
+        (".m4a", "audio/mp4"),
+        (".mkv", "video/x-matroska"),
+        (".ts", "video/mp2t"),
+        (".ts2", "video/mp2t"),
+        (".mts", "video/mp2t"),
+        (".m2ts", "video/mp2t"),
+        (".avi", "video/x-msvideo"),
+        (".wmv", "video/x-ms-wmv"),
+        (".flv", "video/x-flv"),
+        (".webm", "video/webm"),
+        (".mpg", "video/mpeg"),
+        (".mpeg", "video/mpeg"),
+        (".m2t", "video/mp2t"),
+        (".vob", "video/dvd"),
+        (".ogv", "video/ogg"),
+        (".mka", "audio/x-matroska"),
+        (".asf", "video/x-ms-asf"),
+        (".3gp", "video/3gpp"),
+        (".3g2", "video/3gpp2"),
+        (".mp3", "audio/mpeg"),
+        (".mp2", "audio/mpeg"),
+        (".aac", "audio/aac"),
+        (".wav", "audio/wav"),
+        (".flac", "audio/flac"),
+        (".ogg", "audio/ogg"),
+        (".opus", "audio/opus"),
+        (".oga", "audio/ogg"),
+        (".weba", "audio/webm"),
+        (".wma", "audio/x-ms-wma"),
+        (".aiff", "audio/aiff"),
+        (".aif", "audio/aiff"),
+        (".alac", "audio/mp4"),
+        (".ape", "audio/x-ape"),
+        (".m4b", "audio/mp4"),
+        (".caf", "audio/x-caf"),
+        (".ac3", "audio/ac3"),
+        (".eac3", "audio/eac3"),
+        (".dts", "audio/vnd.dts"),
+        (".amr", "audio/amr"),
+    ]
+}
+
 fn content_type(path: &Path) -> &'static str {
-    match extension_with_dot(path).as_str() {
-        ".m4a" => "audio/mp4",
-        ".m4v" => "video/x-m4v",
-        ".mov" => "video/quicktime",
-        _ => "video/mp4",
-    }
+    let extension = extension_with_dot(path);
+    supported_import_extensions()
+        .iter()
+        .find_map(|(supported, mime)| (*supported == extension).then_some(*mime))
+        .unwrap_or("video/mp4")
 }
 
 fn open_library_media_file(root: &Path, relative_path: &str, read_only: bool) -> io::Result<File> {
