@@ -1113,6 +1113,59 @@ final class CacheLibraryViewModelTests: XCTestCase {
     }
 
     @MainActor
+    func testReadOnlyListedItemCannotBeDeletedUsingStaleWritableArgument() async {
+        let listedItem = CacheLibraryItem.fixture(
+            id: "item-a",
+            title: "Imported media",
+            readOnly: true
+        )
+        let staleWritableItem = CacheLibraryItem.fixture(id: "item-a", title: "Imported media")
+        let client = FakeCacheControlClient(
+            serverInfo: .fixture(name: "Server A"),
+            items: [listedItem],
+            playbackSource: .fixture()
+        )
+        let model = CacheLibraryViewModel(
+            defaultServerAddressText: "server-a.local:50051",
+            defaults: defaults,
+            clientFactory: { _ in client }
+        )
+
+        await model.refresh()
+
+        XCTAssertFalse(model.canDelete(staleWritableItem))
+        let deleted = await model.deleteItem(staleWritableItem)
+        XCTAssertFalse(deleted)
+        XCTAssertEqual(model.items.map(\.id), ["item-a"])
+        let requestedDeleteItemIDs = await client.requestedDeleteItemIDs
+        XCTAssertTrue(requestedDeleteItemIDs.isEmpty)
+    }
+
+    @MainActor
+    func testCanDeleteUsesCurrentlyListedReadOnlyState() async {
+        let listedItem = CacheLibraryItem.fixture(id: "item-a", title: "Server A item")
+        let staleReadOnlyItem = CacheLibraryItem.fixture(
+            id: "item-a",
+            title: "Server A item",
+            readOnly: true
+        )
+        let client = FakeCacheControlClient(
+            serverInfo: .fixture(name: "Server A"),
+            items: [listedItem],
+            playbackSource: .fixture()
+        )
+        let model = CacheLibraryViewModel(
+            defaultServerAddressText: "server-a.local:50051",
+            defaults: defaults,
+            clientFactory: { _ in client }
+        )
+
+        await model.refresh()
+
+        XCTAssertTrue(model.canDelete(staleReadOnlyItem))
+    }
+
+    @MainActor
     func testDeleteItemRemovesLoadedItemAndCallsClient() async {
         let firstItem = CacheLibraryItem.fixture(id: "item-a", title: "Server A item")
         let secondItem = CacheLibraryItem.fixture(id: "item-b", title: "Server B item")
@@ -3253,7 +3306,8 @@ extension CacheLibraryItem {
     fileprivate static func fixture(
         id: String,
         title: String,
-        variants: [CacheMediaVariant] = [.fixture()]
+        variants: [CacheMediaVariant] = [.fixture()],
+        readOnly: Bool = false
     ) -> Self {
         Self(
             id: id,
@@ -3262,7 +3316,8 @@ extension CacheLibraryItem {
             source: "localCache",
             sourceID: id,
             posterURI: "",
-            variants: variants
+            variants: variants,
+            readOnly: readOnly
         )
     }
 }

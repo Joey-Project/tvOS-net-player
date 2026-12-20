@@ -34,9 +34,9 @@ The tvOS app should not parse Bilibili APIs, store Bilibili credentials, run BBD
 
 ### Media Storage
 
-The first cache backend should be a server-local directory. SMB/NAS storage can be added by mounting it on the Mac mini and registering the mounted path as another cache root.
+`Cache:RootPath` remains the writable root for downloads and server-owned cache data. Administrators can register additional local, removable, or already-mounted SMB/NAS directories with one `--Cache:ReadOnlyMediaDir` option per absolute path. With an explicit `--Cache:LanMediaBrowseRoot` opt-in, clients on the trusted LAN can also persist selections within the operator-defined parent directories. They cannot expand the server's parent-directory allowlist.
 
-tvOS should not talk to SMB directly in the first design. Keeping SMB behind the LAN cache server gives the app one consistent playback model and avoids shipping SMB client complexity into the Apple TV app.
+These directories feed the same paginated library and HTTP playback endpoints without copying media into the cache. Imported files are filtered by a case-insensitive audio/video extension allowlist, with an explicitly configured `Cache:AllowedExtensions` acting as a narrower filter. The server infers HTTP media types from the extension without probing or transcoding the original. Inclusion in the library does not imply client decoder support. The server rejects deletion even when deletion of managed cache items is enabled. The Mac mini owns SMB mounting and permissions. tvOS does not talk to SMB directly. Mount only paths intended for sharing; the LAN service does not authenticate clients, and a reverse proxy can make public traffic appear local to the server.
 
 ## BBDown Adapter
 

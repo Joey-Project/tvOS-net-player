@@ -24,6 +24,8 @@ mod hls_range_cache;
 mod hls_readiness;
 pub mod library;
 pub mod media;
+mod media_directory_control;
+mod media_directory_settings;
 mod mp4_segments;
 pub mod playback;
 mod playback_policy;
@@ -656,10 +658,32 @@ impl AppState {
             )
             .expect("validated Bilibili output directory must be inside the cache root"),
         );
-        let library = Arc::new(LocalMediaLibrary::new_with_publication_gate(
-            Arc::clone(&options),
-            Arc::clone(&publication_gate),
-        ));
+        let media_directory_control = if options.lan_media_browse_roots.is_empty() {
+            None
+        } else {
+            match media_directory_settings::MediaDirectorySettingsStore::load(
+                task_state_path.with_file_name("media-directory-settings.json"),
+                options.lan_media_browse_roots.clone(),
+                options.read_only_media_dirs.clone(),
+                options.root_path.clone(),
+            ) {
+                Ok(store) => Some(media_directory_control::MediaDirectoryControl::new(store)),
+                Err(error) => {
+                    eprintln!(
+                        "LAN media directory settings are unavailable: {}",
+                        error.kind()
+                    );
+                    None
+                }
+            }
+        };
+        let library = Arc::new(
+            LocalMediaLibrary::new_with_publication_gate(
+                Arc::clone(&options),
+                Arc::clone(&publication_gate),
+            )
+            .with_media_directory_control(media_directory_control),
+        );
         let playback_uri_factory = Arc::new(PlaybackUriFactory::new(Arc::clone(&options)));
         let tasks = Arc::new(
             BilibiliTaskRegistry::with_persistence_path_retention_resource_root_and_publication_gate(

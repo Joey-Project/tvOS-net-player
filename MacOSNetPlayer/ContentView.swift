@@ -17,6 +17,8 @@ struct ContentView: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var selectedItemID: CacheLibraryItem.ID?
     @State private var pendingDeleteItem: CacheLibraryItem?
+    @State private var isMediaDirectorySettingsPresented = false
+    @State private var mediaDirectorySettingsSheetEndpoint: CacheServerEndpoint?
     @State private var isAutoDiscoveryConnecting = false
     @State private var failedAutoDiscoveryServerIDs: Set<String> = []
     @State private var needsSavedPlaybackRevalidation = false
@@ -114,6 +116,30 @@ struct ContentView: View {
         } message: { item in
             Text("Delete \(item.displayTitle) from the cache server.")
         }
+        .sheet(
+            isPresented: $isMediaDirectorySettingsPresented,
+            onDismiss: refreshAfterMediaDirectorySettingsDismissal
+        ) {
+            if let endpoint = mediaDirectorySettingsSheetEndpoint {
+                MediaDirectorySettingsSheet(endpoint: endpoint) {
+                    _ = await refreshCacheAndDiagnostics()
+                }
+            }
+        }
+    }
+
+    private func refreshAfterMediaDirectorySettingsDismissal() {
+        guard let openedEndpoint = mediaDirectorySettingsSheetEndpoint else { return }
+        mediaDirectorySettingsSheetEndpoint = nil
+        guard
+            cacheModel.mediaDirectorySettingsEndpoint != openedEndpoint,
+            cacheModel.hasServerAddress
+        else {
+            return
+        }
+        Task {
+            _ = await refreshCacheAndDiagnostics()
+        }
     }
 
     private var selectedItem: CacheLibraryItem? {
@@ -158,6 +184,17 @@ struct ContentView: View {
                 }
                 .accessibilityIdentifier("cache-server-refresh")
                 .disabled(!cacheModel.canRefresh)
+
+                if let endpoint = cacheModel.mediaDirectorySettingsEndpoint {
+                    Button {
+                        mediaDirectorySettingsSheetEndpoint = endpoint
+                        isMediaDirectorySettingsPresented = true
+                    } label: {
+                        Label("Folders", systemImage: "folder")
+                    }
+                    .help("Media directory settings")
+                    .accessibilityIdentifier("media-directory-settings")
+                }
             }
 
             Text(cacheModel.statusMessage)

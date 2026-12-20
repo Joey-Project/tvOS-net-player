@@ -279,6 +279,10 @@ public struct CacheServerSummary: Equatable, Sendable {
         capabilities.contains(CacheServerCapability.resolverSettingsWrite)
     }
 
+    public var supportsMediaDirectorySettings: Bool {
+        capabilities.contains(CacheServerCapability.mediaDirectorySettings)
+    }
+
     public var supportsHLSPlaybackReadiness: Bool {
         capabilities.contains(CacheServerCapability.hlsPlaybackReadiness)
     }
@@ -379,6 +383,28 @@ public struct UpdateResolverSettingsRequest: Equatable, Sendable {
     }
 }
 
+public struct MediaDirectorySettingsSnapshot: Equatable, Sendable {
+    public let revision: UInt64
+    public let allowedBaseDirectories: [String]
+    public let directories: [String]
+
+    public init(revision: UInt64, allowedBaseDirectories: [String], directories: [String]) {
+        self.revision = revision
+        self.allowedBaseDirectories = allowedBaseDirectories
+        self.directories = directories
+    }
+}
+
+public struct UpdateMediaDirectorySettingsRequest: Equatable, Sendable {
+    public let directories: [String]
+    public let expectedRevision: UInt64
+
+    public init(directories: [String], expectedRevision: UInt64) {
+        self.directories = directories
+        self.expectedRevision = expectedRevision
+    }
+}
+
 public struct CacheHealthStatus: Equatable, Sendable {
     public let state: String
     public let message: String
@@ -416,6 +442,7 @@ public enum CacheServerCapability {
     public static let libraryItemDelete = "libraryItemDelete"
     public static let taskOutputV2 = "taskOutputV2"
     public static let resolverSettingsWrite = "resolverSettingsWrite"
+    public static let mediaDirectorySettings = "mediaDirectorySettings"
     public static let bilibiliAccessKeyLogin = "bilibiliAccessKeyLogin"
     public static let bilibiliCredentialReadiness = "bilibiliCredentialReadiness"
     public static let hlsPlaybackReadiness = "hlsPlaybackReadiness"
@@ -920,6 +947,7 @@ public struct CacheLibraryItem: Identifiable, Equatable, Sendable {
     public let sourceID: String
     public let posterURI: String
     public let variants: [CacheMediaVariant]
+    public let readOnly: Bool
 
     public init(
         id: String,
@@ -928,7 +956,8 @@ public struct CacheLibraryItem: Identifiable, Equatable, Sendable {
         source: String,
         sourceID: String,
         posterURI: String,
-        variants: [CacheMediaVariant]
+        variants: [CacheMediaVariant],
+        readOnly: Bool = false
     ) {
         self.id = id
         self.title = title
@@ -937,6 +966,7 @@ public struct CacheLibraryItem: Identifiable, Equatable, Sendable {
         self.sourceID = sourceID
         self.posterURI = posterURI
         self.variants = variants
+        self.readOnly = readOnly
     }
 
     public var displayTitle: String {

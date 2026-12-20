@@ -2,6 +2,15 @@ import XCTest
 @testable import TVOSNetPlayerCacheClient
 
 final class CacheLibraryItemTests: XCTestCase {
+    func testReadOnlyMapsFromLibraryItemProtoAndDefaultsToFalse() {
+        var readOnlyProto = TvosNetPlayer_V1_LibraryItem()
+        readOnlyProto.readOnly = true
+
+        XCTAssertTrue(CacheLibraryItem(readOnlyProto).readOnly)
+        XCTAssertFalse(CacheLibraryItem(TvosNetPlayer_V1_LibraryItem()).readOnly)
+        XCTAssertFalse(CacheLibraryItem.fixture(variants: []).readOnly)
+    }
+
     func testPrimaryVariantSkipsUnsupportedProtocolsAndEmptyIDs() {
         let item = CacheLibraryItem.fixture(
             variants: [

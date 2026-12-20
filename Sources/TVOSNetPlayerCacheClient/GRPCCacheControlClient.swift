@@ -85,6 +85,52 @@ public final class GRPCCacheControlClient: CacheControlClient {
         }
     }
 
+    public func getMediaDirectorySettings() async throws -> MediaDirectorySettingsSnapshot {
+        do {
+            return try await withGRPCClient(
+                transport: .http2NIOTS(
+                    target: endpoint.grpcTarget,
+                    transportSecurity: endpoint.grpcTransportSecurity
+                )
+            ) { client in
+                let service = TvosNetPlayer_V1_CacheService.Client(wrapping: client)
+                let response = try await service.getMediaDirectorySettings(
+                    TvosNetPlayer_V1_GetMediaDirectorySettingsRequest(),
+                    options: callOptions
+                )
+                return MediaDirectorySettingsSnapshot(response)
+            }
+        } catch let error as RPCError where error.code == .unimplemented {
+            throw CacheControlClientUnsupportedOperation.mediaDirectorySettings
+        }
+    }
+
+    public func updateMediaDirectorySettings(
+        _ settings: UpdateMediaDirectorySettingsRequest
+    ) async throws -> MediaDirectorySettingsSnapshot {
+        do {
+            return try await withGRPCClient(
+                transport: .http2NIOTS(
+                    target: endpoint.grpcTarget,
+                    transportSecurity: endpoint.grpcTransportSecurity
+                )
+            ) { client in
+                let service = TvosNetPlayer_V1_CacheService.Client(wrapping: client)
+                var request = TvosNetPlayer_V1_UpdateMediaDirectorySettingsRequest()
+                request.expectedRevision = settings.expectedRevision
+                request.directories = settings.directories
+                let response = try await service.updateMediaDirectorySettings(request, options: callOptions)
+                return MediaDirectorySettingsSnapshot(response)
+            }
+        } catch let error as RPCError where error.code == .unimplemented {
+            throw CacheControlClientUnsupportedOperation.mediaDirectorySettings
+        } catch let error as RPCError where error.code == .aborted {
+            throw CacheControlClientRevisionConflict()
+        } catch let error as RPCError where error.code == .resourceExhausted {
+            throw CacheControlClientBusy()
+        }
+    }
+
     public func checkHealth() async throws -> CacheHealthStatus {
         do {
             return try await withGRPCClient(
@@ -1230,6 +1276,16 @@ extension ResolverSettingsSnapshot {
     }
 }
 
+extension MediaDirectorySettingsSnapshot {
+    fileprivate init(_ proto: TvosNetPlayer_V1_MediaDirectorySettingsSnapshot) {
+        self.init(
+            revision: proto.revision,
+            allowedBaseDirectories: proto.allowedBaseDirectories,
+            directories: proto.directories
+        )
+    }
+}
+
 extension ResolverEndpoint {
     fileprivate init(_ proto: TvosNetPlayer_V1_ResolverEndpoint) {
         self.init(
@@ -1486,7 +1542,7 @@ extension HLSCacheEvictionSummary {
 }
 
 extension CacheLibraryItem {
-    fileprivate init(_ proto: TvosNetPlayer_V1_LibraryItem) {
+    init(_ proto: TvosNetPlayer_V1_LibraryItem) {
         self.init(
             id: proto.id,
             title: proto.title,
@@ -1494,7 +1550,8 @@ extension CacheLibraryItem {
             source: String(describing: proto.source),
             sourceID: proto.sourceID,
             posterURI: proto.posterUri,
-            variants: proto.variants.map(CacheMediaVariant.init)
+            variants: proto.variants.map(CacheMediaVariant.init),
+            readOnly: proto.readOnly
         )
     }
 }

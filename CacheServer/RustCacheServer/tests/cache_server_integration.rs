@@ -1,4 +1,9 @@
-use std::{net::TcpListener, path::Path, time::Duration};
+use std::{
+    collections::HashSet,
+    net::TcpListener,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 #[cfg(target_os = "macos")]
@@ -11,12 +16,12 @@ use tvos_net_player_cache_server::{
     config::CacheServerOptions,
     generated::tvos_net_player::v1::{
         CancelTaskRequest, CheckHealthRequest, CreateBilibiliTaskRequest, DeleteLibraryItemRequest,
-        GetHlsCacheStatusRequest, GetLibraryItemRequest, GetPlaybackSourceRequest,
-        GetServerInfoRequest, GetTaskRequest, LibrarySource, ListCacheRootsRequest,
-        ListLibraryItemsRequest, RescanLibraryRequest, ServerCapability, TaskState,
-        WatchTasksRequest, cache_service_client::CacheServiceClient,
-        library_service_client::LibraryServiceClient, server_service_client::ServerServiceClient,
-        task_service_client::TaskServiceClient,
+        GetHlsCacheStatusRequest, GetLibraryItemRequest, GetMediaDirectorySettingsRequest,
+        GetPlaybackSourceRequest, GetServerInfoRequest, GetTaskRequest, LibraryFilter,
+        LibrarySource, ListCacheRootsRequest, ListLibraryItemsRequest, RescanLibraryRequest,
+        ServerCapability, TaskState, UpdateMediaDirectorySettingsRequest, WatchTasksRequest,
+        cache_service_client::CacheServiceClient, library_service_client::LibraryServiceClient,
+        server_service_client::ServerServiceClient, task_service_client::TaskServiceClient,
     },
     run_grpc_server, run_media_server,
 };
@@ -183,6 +188,376 @@ async fn rejects_path_escape_and_symlink_media() {
     assert_eq!(Code::NotFound, linked_error.code());
     #[cfg(not(target_os = "macos"))]
     assert_eq!(Code::FailedPrecondition, linked_error.code());
+}
+
+#[tokio::test]
+async fn discovers_multiple_read_only_media_roots_without_granting_mutation() {
+    let fixture = tempfile::tempdir().unwrap();
+    let first = fixture.path().join("First");
+    let second = fixture.path().join("Second");
+    let initially_missing = fixture.path().join("Missing");
+    let outside = fixture.path().join("Outside.mp4");
+    std::fs::write(&outside, b"outside").unwrap();
+    for root in [&first, &second] {
+        let movies = root.join("Movies");
+        std::fs::create_dir_all(&movies).unwrap();
+        std::fs::write(movies.join("Shared Clip.mp4"), b"readonly-media-bytes").unwrap();
+        std::fs::write(movies.join("Notes.txt"), b"plain text").unwrap();
+        create_symlink(&outside, &movies.join("Linked Outside.mp4"));
+    }
+    let first = first.canonicalize().unwrap();
+    let second = second.canonicalize().unwrap();
+    let server = TestServer::start_with_options(
+        "127.0.0.1",
+        vec![first.clone(), second, initially_missing.clone()],
+    )
+    .await;
+    let channel = server.channel().await;
+    let mut library_client = LibraryServiceClient::new(channel.clone());
+    let mut cache_client = CacheServiceClient::new(channel);
+
+    let disabled_update = cache_client
+        .update_media_directory_settings(UpdateMediaDirectorySettingsRequest {
+            expected_revision: 0,
+            directories: vec![first.to_string_lossy().into_owned()],
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(Code::Unavailable, disabled_update.code());
+
+    let roots = cache_client
+        .list_cache_roots(ListCacheRootsRequest {})
+        .await
+        .unwrap()
+        .into_inner()
+        .roots;
+    assert_eq!(4, roots.len());
+    assert!(
+        roots
+            .iter()
+            .any(|root| root.id == "default" && root.writable)
+    );
+    assert_eq!(3, roots.iter().filter(|root| !root.writable).count());
+    let mut scoped_item_counts = Vec::new();
+    for root in roots.iter().filter(|root| !root.writable) {
+        let rescan = library_client
+            .rescan_library(RescanLibraryRequest {
+                cache_root_ids: vec![root.id.clone()],
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        scoped_item_counts.push(rescan.discovered_item_count);
+    }
+    scoped_item_counts.sort_unstable();
+    assert_eq!(vec![0, 1, 1], scoped_item_counts);
+
+    let first_page = library_client
+        .list_library_items(ListLibraryItemsRequest {
+            page_size: 1,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(1, first_page.items.len());
+    assert!(!first_page.next_page_token.is_empty());
+
+    let mut items = first_page.items;
+    let mut page_token = first_page.next_page_token;
+    for _ in 0..2 {
+        assert!(!page_token.is_empty());
+        let page = library_client
+            .list_library_items(ListLibraryItemsRequest {
+                page_token,
+                page_size: 1,
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        items.extend(page.items);
+        page_token = page.next_page_token;
+    }
+    assert!(page_token.is_empty());
+    assert_eq!(
+        3,
+        items.len(),
+        "the unavailable extra root contributes no item"
+    );
+    assert_eq!(
+        3,
+        items
+            .iter()
+            .map(|item| &item.id)
+            .collect::<HashSet<_>>()
+            .len()
+    );
+    assert_eq!(
+        2,
+        items
+            .iter()
+            .filter(|item| item.title == "Shared Clip")
+            .count()
+    );
+    assert!(
+        items
+            .iter()
+            .filter(|item| item.title == "Shared Clip")
+            .all(|item| item.read_only)
+    );
+    assert!(items.iter().all(|item| item.title != "Notes"));
+    assert!(
+        items
+            .iter()
+            .any(|item| item.title == "Sample Clip" && !item.read_only)
+    );
+
+    let filtered = library_client
+        .list_library_items(ListLibraryItemsRequest {
+            filter: Some(LibraryFilter {
+                search_text: "Shared Clip".to_owned(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(2, filtered.items.len());
+
+    for item in items.iter().filter(|item| item.read_only) {
+        let error = cache_client
+            .delete_library_item(DeleteLibraryItemRequest {
+                id: item.id.clone(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(Code::PermissionDenied, error.code());
+    }
+
+    std::fs::create_dir(&initially_missing).unwrap();
+    std::fs::write(initially_missing.join("Reconnected.mp4"), b"reconnected").unwrap();
+    let refreshed = library_client
+        .list_library_items(ListLibraryItemsRequest::default())
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(4, refreshed.items.len());
+    assert!(
+        refreshed
+            .items
+            .iter()
+            .any(|item| item.read_only && item.title == "Reconnected")
+    );
+
+    #[cfg(target_os = "macos")]
+    {
+        let item = items
+            .iter()
+            .find(|item| item.title == "Shared Clip")
+            .unwrap();
+        let playback = library_client
+            .get_playback_source(GetPlaybackSourceRequest {
+                item_id: item.id.clone(),
+                variant_id: "original".to_owned(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        let response = reqwest::Client::new()
+            .get(&playback.uri)
+            .header(reqwest::header::RANGE, "bytes=0-3")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(StatusCode::PARTIAL_CONTENT, response.status());
+        assert_eq!(b"read", response.bytes().await.unwrap().as_ref());
+    }
+}
+
+#[tokio::test]
+#[cfg(target_os = "macos")]
+async fn read_only_imports_use_media_allowlist_mime_and_explicit_narrowing() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().join("Imports");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("Film.MKV"), b"matroska-bytes").unwrap();
+    std::fs::write(root.join("Transport.TS2"), b"transport-stream").unwrap();
+    std::fs::write(root.join("Song.MP3"), b"mpeg-audio").unwrap();
+    std::fs::write(root.join("Notes.txt"), b"not media").unwrap();
+    let server =
+        TestServer::start_with_options("127.0.0.1", vec![root.canonicalize().unwrap()]).await;
+    let channel = server.channel().await;
+    let mut library = LibraryServiceClient::new(channel);
+    let listed = library
+        .list_library_items(ListLibraryItemsRequest::default())
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(4, listed.items.len());
+    for (title, mime, bytes) in [
+        ("Film", "video/x-matroska", "matroska-bytes"),
+        ("Transport", "video/mp2t", "transport-stream"),
+        ("Song", "audio/mpeg", "mpeg-audio"),
+    ] {
+        let item = listed
+            .items
+            .iter()
+            .find(|item| item.title == title)
+            .unwrap();
+        let playback = library
+            .get_playback_source(GetPlaybackSourceRequest {
+                item_id: item.id.clone(),
+                variant_id: "original".to_owned(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        let response = reqwest::Client::new()
+            .get(&playback.uri)
+            .header(reqwest::header::RANGE, "bytes=0-2")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(StatusCode::PARTIAL_CONTENT, response.status());
+        assert_eq!(mime, response.headers()[reqwest::header::CONTENT_TYPE]);
+        assert_eq!(
+            format!("bytes 0-2/{0}", bytes.len()),
+            response.headers()[reqwest::header::CONTENT_RANGE]
+        );
+        assert_eq!(
+            &bytes.as_bytes()[..3],
+            response.bytes().await.unwrap().as_ref()
+        );
+    }
+
+    let narrowed =
+        TestServer::start_with_import_extension_override(root.clone(), vec!["mp3".to_owned()])
+            .await;
+    let page = LibraryServiceClient::new(narrowed.channel().await)
+        .list_library_items(ListLibraryItemsRequest::default())
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        vec!["Song"],
+        page.items
+            .iter()
+            .map(|item| item.title.clone())
+            .collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test]
+async fn configures_lan_media_directories_with_revision_and_base_restrictions() {
+    let area = tempfile::tempdir().unwrap();
+    let base = area.path().join("Allowed");
+    let child = base.join("Library");
+    let outside = area.path().join("Outside");
+    std::fs::create_dir_all(&child).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(child.join("LAN Clip.mp4"), b"inside").unwrap();
+    std::fs::write(outside.join("Outside Clip.mp4"), b"outside").unwrap();
+    let base = base.canonicalize().unwrap();
+    let child = child.canonicalize().unwrap();
+    let outside = outside.canonicalize().unwrap();
+    let server = TestServer::start_with_lan_browse_roots(vec![base.clone()]).await;
+    let channel = server.channel().await;
+    let mut cache_client = CacheServiceClient::new(channel.clone());
+    let mut library_client = LibraryServiceClient::new(channel);
+
+    let initial = cache_client
+        .get_media_directory_settings(GetMediaDirectorySettingsRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    let server_info = ServerServiceClient::new(server.channel().await)
+        .get_server_info(GetServerInfoRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(
+        server_info
+            .capabilities
+            .contains(&(ServerCapability::MediaDirectorySettings as i32))
+    );
+    assert_eq!(
+        vec![base.to_string_lossy().into_owned()],
+        initial.allowed_base_directories
+    );
+    assert!(initial.directories.is_empty());
+    let updated = cache_client
+        .update_media_directory_settings(UpdateMediaDirectorySettingsRequest {
+            expected_revision: initial.revision,
+            directories: vec![child.to_string_lossy().into_owned()],
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        vec![child.to_string_lossy().into_owned()],
+        updated.directories
+    );
+    assert!(updated.revision > initial.revision);
+
+    let outside_error = cache_client
+        .update_media_directory_settings(UpdateMediaDirectorySettingsRequest {
+            expected_revision: updated.revision,
+            directories: vec![outside.to_string_lossy().into_owned()],
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(Code::InvalidArgument, outside_error.code());
+    let stale_error = cache_client
+        .update_media_directory_settings(UpdateMediaDirectorySettingsRequest {
+            expected_revision: initial.revision,
+            directories: Vec::new(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(Code::Aborted, stale_error.code());
+
+    let current = cache_client
+        .get_media_directory_settings(GetMediaDirectorySettingsRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(updated.revision, current.revision);
+    assert_eq!(updated.directories, current.directories);
+    let listed = library_client
+        .list_library_items(ListLibraryItemsRequest::default())
+        .await
+        .unwrap()
+        .into_inner();
+    let lan_item = listed
+        .items
+        .iter()
+        .find(|item| item.title == "LAN Clip")
+        .unwrap();
+    assert!(lan_item.read_only);
+    assert_eq!("Library/LAN Clip.mp4", lan_item.subtitle);
+
+    let removed = cache_client
+        .update_media_directory_settings(UpdateMediaDirectorySettingsRequest {
+            expected_revision: current.revision,
+            directories: Vec::new(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(removed.directories.is_empty());
+    let after_remove = library_client
+        .list_library_items(ListLibraryItemsRequest::default())
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(
+        after_remove
+            .items
+            .iter()
+            .all(|item| item.title != "LAN Clip")
+    );
 }
 
 #[cfg(target_os = "macos")]
@@ -457,6 +832,45 @@ impl TestServer {
     }
 
     async fn start_with_media_listen_host(media_listen_host: &str) -> Self {
+        Self::start_with_options(media_listen_host, Vec::new()).await
+    }
+
+    async fn start_with_options(
+        media_listen_host: &str,
+        read_only_media_dirs: Vec<PathBuf>,
+    ) -> Self {
+        Self::start_with_all_options(media_listen_host, read_only_media_dirs, Vec::new()).await
+    }
+
+    async fn start_with_lan_browse_roots(lan_media_browse_roots: Vec<PathBuf>) -> Self {
+        Self::start_with_all_options("127.0.0.1", Vec::new(), lan_media_browse_roots).await
+    }
+
+    async fn start_with_all_options(
+        media_listen_host: &str,
+        read_only_media_dirs: Vec<PathBuf>,
+        lan_media_browse_roots: Vec<PathBuf>,
+    ) -> Self {
+        Self::start_with_import_override(
+            media_listen_host,
+            read_only_media_dirs,
+            lan_media_browse_roots,
+            None,
+        )
+        .await
+    }
+
+    async fn start_with_import_extension_override(root: PathBuf, extensions: Vec<String>) -> Self {
+        Self::start_with_import_override("127.0.0.1", vec![root], Vec::new(), Some(extensions))
+            .await
+    }
+
+    async fn start_with_import_override(
+        media_listen_host: &str,
+        read_only_media_dirs: Vec<PathBuf>,
+        lan_media_browse_roots: Vec<PathBuf>,
+        import_allowed_extensions: Option<Vec<String>>,
+    ) -> Self {
         let temp_root = tempfile::tempdir().unwrap();
         let root_path = temp_root.path().canonicalize().unwrap();
         let outside_root = tempfile::tempdir().unwrap();
@@ -473,6 +887,13 @@ impl TestServer {
         let grpc_url = format!("http://127.0.0.1:{grpc_port}");
         let media_listen_url = format!("http://{media_listen_host}:{media_port}");
         let media_url = format!("http://127.0.0.1:{media_port}");
+        let mut allowed_extensions = CacheServerOptions::default().allowed_extensions;
+        if let Some(extensions) = &import_allowed_extensions {
+            allowed_extensions.clone_from(extensions);
+        }
+        if !read_only_media_dirs.is_empty() {
+            allowed_extensions.push(".txt".to_owned());
+        }
         let state = AppState::new(CacheServerOptions {
             server_name: "Test Cache".to_owned(),
             task_state_path: root_path.join(".state").join("tasks.json"),
@@ -481,6 +902,10 @@ impl TestServer {
             media_listen_url,
             allow_library_item_delete: true,
             bilibili_worker_enabled: false,
+            allowed_extensions,
+            import_allowed_extensions,
+            read_only_media_dirs,
+            lan_media_browse_roots,
             ..CacheServerOptions::default()
         });
 
