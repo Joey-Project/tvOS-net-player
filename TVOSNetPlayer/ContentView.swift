@@ -12,11 +12,15 @@ struct ContentView: View {
     @ObservedObject var discoveryModel: CacheServerDiscoveryViewModel
     @ObservedObject var bilibiliModel: BilibiliTaskViewModel
     @ObservedObject var bilibiliLoginModel: BilibiliLoginViewModel
+    @StateObject private var pgcBrowseModel = BilibiliPgcBrowseViewModel()
     @Environment(\.scenePhase) private var scenePhase
     @State private var pendingDeleteItem: CacheLibraryItem?
     @State private var isCacheLibraryPresented = false
     @State private var areBilibiliCandidatesPresented = false
     @State private var areBilibiliResultsPresented = false
+    @State private var presentedPgcBrowseList: PgcBrowseList?
+    @State private var shouldPresentCandidatesAfterPgcDismissal = false
+    @State private var pgcBrowseReturnFocus: FocusedControl = .animeTimetableOpen
     @State private var isLoginQRPresented = false
     @State private var isResolverSettingsPresented = false
     @State private var isMediaDirectorySettingsPresented = false
@@ -31,6 +35,8 @@ struct ContentView: View {
         case cacheServerField
         case refreshButton
         case cacheLibraryOpen
+        case animeTimetableOpen
+        case movieIndexOpen
         case cacheSearchField
         case cacheSearchButton
         case cacheLoadMoreButton
@@ -41,6 +47,9 @@ struct ContentView: View {
         case bilibiliForgetButton
         case bilibiliCandidateLoadMoreButton
         case bilibiliCandidatesOpen
+        case pgcAnimeSeason(UInt64)
+        case pgcMovieSeason(UInt64)
+        case pgcMovieLoadMore
         case bilibiliResultsOpen
         case bilibiliTaskResultsLoadMoreButton
         case bilibiliTaskResultsRetryButton
@@ -49,6 +58,13 @@ struct ContentView: View {
         case playbackToggleButton
         case playbackSkipBackwardButton
         case playbackSkipForwardButton
+    }
+
+    private enum PgcBrowseList: String, Identifiable, Equatable {
+        case animeTimetable
+        case movieIndex
+
+        var id: String { rawValue }
     }
 
     var body: some View {
@@ -82,6 +98,7 @@ struct ContentView: View {
             await bilibiliModel.restoreSavedTask(serverAddressText: cacheModel.serverAddressText)
         }
         .onAppear {
+            pgcBrowseModel.useSupportedEndpoint(cacheModel.bilibiliPgcBrowseEndpoint)
             if !isUITesting {
                 discoveryModel.start()
                 Task {
@@ -106,6 +123,13 @@ struct ContentView: View {
                 Task {
                     await bilibiliLoginModel.activate(serverAddressText: newValue)
                 }
+            }
+        }
+        .onChange(of: cacheModel.bilibiliPgcBrowseEndpoint) { _, endpoint in
+            pgcBrowseModel.useSupportedEndpoint(endpoint)
+            if endpoint == nil {
+                presentedPgcBrowseList = nil
+                shouldPresentCandidatesAfterPgcDismissal = false
             }
         }
         .onChange(of: bilibiliLoginModel.verificationQRPayload) { _, payload in
@@ -161,6 +185,14 @@ struct ContentView: View {
             }
         ) {
             bilibiliResultsListScreen
+        }
+        .fullScreenCover(item: $presentedPgcBrowseList, onDismiss: presentCandidatesAfterPgcDismissal) { list in
+            switch list {
+            case .animeTimetable:
+                animeTimetableListScreen
+            case .movieIndex:
+                movieIndexListScreen
+            }
         }
         .sheet(isPresented: $isLoginQRPresented) {
             bilibiliLoginQRSheet
@@ -316,6 +348,28 @@ struct ContentView: View {
             .focused($focusedControl, equals: .cacheLibraryOpen)
             .accessibilityIdentifier("cache-library-open")
 
+            if cacheModel.bilibiliPgcBrowseEndpoint != nil {
+                Button {
+                    presentPgcBrowseList(.animeTimetable)
+                } label: {
+                    Label("Anime Timetable", systemImage: "calendar")
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .buttonStyle(.bordered)
+                .focused($focusedControl, equals: .animeTimetableOpen)
+                .accessibilityIdentifier("bilibili-pgc-anime-open")
+
+                Button {
+                    presentPgcBrowseList(.movieIndex)
+                } label: {
+                    Label("Movie Index", systemImage: "film.stack")
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .buttonStyle(.bordered)
+                .focused($focusedControl, equals: .movieIndexOpen)
+                .accessibilityIdentifier("bilibili-pgc-movie-open")
+            }
+
             Button {
                 areBilibiliCandidatesPresented = true
             } label: {
@@ -335,6 +389,39 @@ struct ContentView: View {
             .buttonStyle(.bordered)
             .focused($focusedControl, equals: .bilibiliResultsOpen)
             .accessibilityIdentifier("bilibili-results-open")
+        }
+    }
+
+    private func presentPgcBrowseList(_ list: PgcBrowseList) {
+        guard let endpoint = cacheModel.bilibiliPgcBrowseEndpoint else { return }
+        pgcBrowseModel.useSupportedEndpoint(endpoint)
+        pgcBrowseReturnFocus = list == .animeTimetable ? .animeTimetableOpen : .movieIndexOpen
+        focusedControl = pgcBrowseReturnFocus
+        presentedPgcBrowseList = list
+    }
+
+    private func presentCandidatesAfterPgcDismissal() {
+        guard shouldPresentCandidatesAfterPgcDismissal else {
+            focusedControl = pgcBrowseReturnFocus
+            return
+        }
+        shouldPresentCandidatesAfterPgcDismissal = false
+        areBilibiliCandidatesPresented = true
+    }
+
+    private func selectPgcTitle(_ title: BilibiliPgcTitle) {
+        guard let endpoint = cacheModel.bilibiliPgcBrowseEndpoint else { return }
+        Task {
+            guard
+                await bilibiliModel.resolvePgcSeason(
+                    seasonID: title.seasonID,
+                    serverAddressText: endpoint.displayAddress
+                )
+            else {
+                return
+            }
+            shouldPresentCandidatesAfterPgcDismissal = true
+            presentedPgcBrowseList = nil
         }
     }
 
@@ -456,6 +543,162 @@ struct ContentView: View {
             Text("Delete \(item.displayTitle) from the cache server.")
         }
         .onExitCommand { isCacheLibraryPresented = false }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color.black.ignoresSafeArea())
+        .preferredColorScheme(.dark)
+    }
+
+    private var animeTimetableListScreen: some View {
+        VStack(spacing: 0) {
+            nativeListHeader(title: "Anime Timetable", closeID: "bilibili-pgc-anime-close") {
+                presentedPgcBrowseList = nil
+            }
+            List {
+                if bilibiliModel.isResolving {
+                    Section {
+                        ProgressView("Resolving selected season")
+                    }
+                }
+                if let errorMessage = pgcBrowseModel.animeErrorMessage {
+                    Section {
+                        Text(errorMessage).font(.callout).foregroundStyle(.red)
+                        Button {
+                            Task { await pgcBrowseModel.loadAnimeTimetable() }
+                        } label: {
+                            Label("Retry", systemImage: "arrow.clockwise")
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                }
+                if pgcBrowseModel.isLoadingAnime && pgcBrowseModel.animeDays.isEmpty {
+                    Section { ProgressView("Loading timetable") }
+                } else if pgcBrowseModel.animeDays.isEmpty {
+                    Section {
+                        Text(
+                            pgcBrowseModel.animeErrorMessage == nil ? "No anime scheduled." : "No timetable available."
+                        )
+                        .foregroundStyle(.secondary)
+                    }
+                }
+                ForEach(pgcBrowseModel.animeDays, id: \.dateTimestamp) { day in
+                    Section(day.isToday ? "\(day.date) (Today)" : day.date) {
+                        ForEach(day.titles, id: \.seasonID) { title in
+                            Button {
+                                selectPgcTitle(title)
+                            } label: {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(title.title).lineLimit(2)
+                                    Text(title.subtitle.isEmpty ? "Season \(title.seasonID)" : title.subtitle)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(2)
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                            .buttonStyle(.bordered)
+                            .disabled(!bilibiliModel.canPreparePgcSeason || cacheModel.bilibiliPgcBrowseEndpoint == nil)
+                            .focused($focusedControl, equals: .pgcAnimeSeason(title.seasonID))
+                            .accessibilityIdentifier("bilibili-pgc-anime-season-\(title.seasonID)")
+                        }
+                    }
+                }
+            }
+            .accessibilityIdentifier("bilibili-pgc-anime-list")
+        }
+        .task { await pgcBrowseModel.loadAnimeTimetable() }
+        .onExitCommand { presentedPgcBrowseList = nil }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color.black.ignoresSafeArea())
+        .preferredColorScheme(.dark)
+    }
+
+    private var movieIndexListScreen: some View {
+        VStack(spacing: 0) {
+            nativeListHeader(title: "Movie Index", closeID: "bilibili-pgc-movie-close") {
+                presentedPgcBrowseList = nil
+            }
+            List {
+                if bilibiliModel.isResolving {
+                    Section { ProgressView("Resolving selected season") }
+                }
+                if pgcBrowseModel.isLoadingMovies && pgcBrowseModel.movieTitles.isEmpty {
+                    Section { ProgressView("Loading movies") }
+                }
+                if let errorMessage = pgcBrowseModel.movieErrorMessage {
+                    Section {
+                        Text(errorMessage).font(.callout).foregroundStyle(.red)
+                        if pgcBrowseModel.canRetryMovies {
+                            Button {
+                                Task {
+                                    if pgcBrowseModel.movieTitles.isEmpty {
+                                        await pgcBrowseModel.loadMovies()
+                                    } else {
+                                        await pgcBrowseModel.loadMoreMovies()
+                                    }
+                                }
+                            } label: {
+                                Label("Retry", systemImage: "arrow.clockwise")
+                            }
+                            .buttonStyle(.bordered)
+                        }
+                    }
+                }
+                if pgcBrowseModel.movieTitles.isEmpty, !pgcBrowseModel.isLoadingMovies {
+                    Section {
+                        Text(pgcBrowseModel.movieErrorMessage == nil ? "No movies available." : "No movies loaded.")
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                if !pgcBrowseModel.movieTitles.isEmpty {
+                    Section("Movies") {
+                        ForEach(pgcBrowseModel.movieTitles, id: \.seasonID) { title in
+                            Button {
+                                selectPgcTitle(title)
+                            } label: {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(title.title).lineLimit(2)
+                                    if !title.subtitle.isEmpty {
+                                        Text(title.subtitle)
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(2)
+                                    }
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                            .buttonStyle(.bordered)
+                            .disabled(!bilibiliModel.canPreparePgcSeason || cacheModel.bilibiliPgcBrowseEndpoint == nil)
+                            .focused($focusedControl, equals: .pgcMovieSeason(title.seasonID))
+                            .accessibilityIdentifier("bilibili-pgc-movie-season-\(title.seasonID)")
+                            .task(id: title.seasonID) {
+                                await pgcBrowseModel.loadMoreMoviesIfNeeded(appearingSeasonID: title.seasonID)
+                            }
+                        }
+                    }
+                }
+                if pgcBrowseModel.isLoadingMoreMovies {
+                    Section { ProgressView("Loading more movies") }
+                }
+                if pgcBrowseModel.canLoadMoreMovies {
+                    Section {
+                        Button {
+                            Task { await pgcBrowseModel.loadMoreMovies() }
+                        } label: {
+                            Label("Load More Movies", systemImage: "chevron.down.circle")
+                        }
+                        .buttonStyle(.bordered)
+                        .focused($focusedControl, equals: .pgcMovieLoadMore)
+                        .accessibilityIdentifier("bilibili-pgc-movie-load-more")
+                    }
+                }
+                if pgcBrowseModel.hasReachedMoviePageLimit {
+                    Section { Text("Movie page limit reached.").foregroundStyle(.secondary) }
+                }
+            }
+            .accessibilityIdentifier("bilibili-pgc-movie-list")
+        }
+        .task { await pgcBrowseModel.loadMovies() }
+        .onExitCommand { presentedPgcBrowseList = nil }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color.black.ignoresSafeArea())
         .preferredColorScheme(.dark)

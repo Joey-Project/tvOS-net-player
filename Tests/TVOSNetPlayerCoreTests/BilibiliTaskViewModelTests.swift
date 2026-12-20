@@ -1680,6 +1680,47 @@ final class BilibiliTaskViewModelTests: XCTestCase {
         XCTAssertTrue(requests.isEmpty)
     }
 
+    func testResolvePgcSeasonWithSingleCandidatePreparesChooserWithoutCreatingTask() async {
+        let source = "https://www.bilibili.com/bangumi/play/ss12345"
+        let client = FakeBilibiliCacheControlClient(
+            resolveResponses: [
+                .success(
+                    .fixture(
+                        source: source,
+                        title: "Selected season",
+                        candidates: [.fixture(selectionID: "episode:1", title: "Episode 1", index: 1)],
+                        defaultSelectionID: "episode:1"
+                    ))
+            ],
+            createResponses: []
+        )
+        let model = BilibiliTaskViewModel(
+            sourceText: "stale input",
+            clientFactory: { _ in client }
+        )
+        model.submissionMode = .download
+
+        let didResolve = await model.resolvePgcSeason(
+            seasonID: 12345,
+            serverAddressText: "mac-mini.local:50051"
+        )
+
+        let resolvedRequests = await client.resolvedRequestsSnapshot()
+        let createdRequests = await client.createdRequestsSnapshot()
+        let v2TaskRequests = await client.v2TaskRequestsSnapshot()
+        XCTAssertTrue(didResolve)
+        XCTAssertEqual(model.sourceText, source)
+        XCTAssertEqual(model.submissionMode, .playback)
+        XCTAssertEqual(resolvedRequests.map(\.urlOrID), [source])
+        XCTAssertEqual(model.resolvedCandidates.map(\.title), ["Episode 1"])
+        XCTAssertTrue(model.isWaitingForCandidateSelection)
+        XCTAssertTrue(model.canSubmit)
+        XCTAssertNil(model.currentTask)
+        XCTAssertFalse(model.isSubmitting)
+        XCTAssertTrue(createdRequests.isEmpty)
+        XCTAssertTrue(v2TaskRequests.isEmpty)
+    }
+
     func testReResolveDownloadIgnoresInvalidPlaybackCodec() async {
         let client = FakeBilibiliCacheControlClient(
             resolveResponses: [

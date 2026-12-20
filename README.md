@@ -7,6 +7,7 @@
 - 手动 URL v0 工作流：保存上次播放地址，支持停止、清空和输入校验。
 - LAN cache client v0：输入 Mac mini cache server 地址，刷新 gRPC library 首屏预览，选择可播放 variant，并把 HTTP/HLS playback source 交给 `AVPlayer`。
 - LAN cache server MVP：用 gRPC 提供控制面，用 HTTP Range endpoint 提供 `AVPlayer` 可播放媒体 URL，并包含可落盘恢复的 Bilibili task worker 和 BBDown Rust adapter。
+- Bilibili PGC 浏览：tvOS 和 macOS 在连接支持此能力的 LAN server 后，可用原生列表浏览番剧更新表和分页电影索引。点选条目会进入现有 V2 选集，不会自动播放。首版不含纪录片。
 - Swift package tests：覆盖 core URL 规范化和 cache client model/pagination 行为，不依赖本机 tvOS simulator runtime。
 - GitHub Actions CI：pre-commit checks、tvOS simulator build、macOS app build、LAN cache server build、tvOS/macOS XCTest targets、core tests、cache server integration tests，以及独立的原生弱网/ABR/转码验收。
 - LAN 刷新脚本：从这台 Mac build/sign，然后通过 `devicectl` 安装到同一局域网内已配对的 Apple TV。

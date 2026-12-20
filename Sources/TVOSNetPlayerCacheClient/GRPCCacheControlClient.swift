@@ -252,6 +252,58 @@ public final class GRPCCacheControlClient: CacheControlClient {
         }
     }
 
+    public func getBilibiliAnimeTimetable() async throws -> [BilibiliAnimeTimetableDay] {
+        try Task.checkCancellation()
+        do {
+            let days = try await withGRPCClient(
+                transport: .http2NIOTS(
+                    target: endpoint.grpcTarget,
+                    transportSecurity: endpoint.grpcTransportSecurity
+                )
+            ) { client in
+                let service = TvosNetPlayer_V1_TaskService.Client(wrapping: client)
+                let response = try await service.getBilibiliAnimeTimetable(
+                    TvosNetPlayer_V1_GetBilibiliAnimeTimetableRequest(),
+                    options: callOptions
+                )
+                return response.days.map(BilibiliAnimeTimetableDay.init)
+            }
+            try Task.checkCancellation()
+            return days
+        } catch {
+            if Task.isCancelled || error is CancellationError { throw CancellationError() }
+            if let rpcError = error as? RPCError, rpcError.code == .unimplemented {
+                throw CacheControlClientUnsupportedOperation.bilibiliPgcBrowse
+            }
+            throw error
+        }
+    }
+
+    public func listBilibiliMovies(page: UInt32) async throws -> BilibiliMoviePage {
+        try Task.checkCancellation()
+        do {
+            let result = try await withGRPCClient(
+                transport: .http2NIOTS(
+                    target: endpoint.grpcTarget,
+                    transportSecurity: endpoint.grpcTransportSecurity
+                )
+            ) { client in
+                let service = TvosNetPlayer_V1_TaskService.Client(wrapping: client)
+                var request = TvosNetPlayer_V1_ListBilibiliMoviesRequest()
+                request.page = page
+                return try await service.listBilibiliMovies(request, options: callOptions)
+            }
+            try Task.checkCancellation()
+            return BilibiliMoviePage(result)
+        } catch {
+            if Task.isCancelled || error is CancellationError { throw CancellationError() }
+            if let rpcError = error as? RPCError, rpcError.code == .unimplemented {
+                throw CacheControlClientUnsupportedOperation.bilibiliPgcBrowse
+            }
+            throw error
+        }
+    }
+
     public func getHLSCacheStatus() async throws -> HLSCacheStatus {
         try await withGRPCClient(
             transport: .http2NIOTS(
@@ -1261,6 +1313,32 @@ extension CacheServerSummary {
             version: proto.version,
             mediaBaseURIs: proto.mediaBaseUris,
             capabilities: proto.capabilities.map { String(describing: $0) }
+        )
+    }
+}
+
+extension BilibiliPgcTitle {
+    init(_ proto: TvosNetPlayer_V1_BilibiliPgcTitle) {
+        self.init(seasonID: proto.seasonID, title: proto.title, subtitle: proto.subtitle)
+    }
+}
+
+extension BilibiliAnimeTimetableDay {
+    init(_ proto: TvosNetPlayer_V1_BilibiliAnimeTimetableDay) {
+        self.init(
+            date: proto.date,
+            dateTimestamp: proto.dateTs,
+            isToday: proto.isToday,
+            titles: proto.titles.map(BilibiliPgcTitle.init)
+        )
+    }
+}
+
+extension BilibiliMoviePage {
+    init(_ proto: TvosNetPlayer_V1_BilibiliMoviePage) {
+        self.init(
+            titles: proto.titles.map(BilibiliPgcTitle.init),
+            nextPage: proto.nextPage == 0 ? nil : proto.nextPage
         )
     }
 }

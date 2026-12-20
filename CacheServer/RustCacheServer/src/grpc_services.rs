@@ -28,6 +28,7 @@ use crate::{
         BilibiliPlaybackVariantKind, recover_stable_collection_candidate,
     },
     bilibili_login::{BilibiliLoginManager, credential_login_available},
+    bilibili_pgc_browse::PgcBrowseError,
     bilibili_playback::{
         BilibiliContentIdentity as AdapterBilibiliContentIdentity,
         BilibiliContentKind as AdapterBilibiliContentKind, BilibiliInputResolution,
@@ -45,12 +46,13 @@ use crate::{
     cdn_history::RECENT_ORIGIN_SUPPLY_MAX_AGE,
     config::{BbdownRestrictedArea, CacheServerOptions},
     generated::tvos_net_player::v1::{
-        BilibiliApiMode, BilibiliContentIdentity as ProtoBilibiliContentIdentity,
-        BilibiliContentKind, BilibiliCredentialProfile, BilibiliCredentialReadiness,
-        BilibiliCredentialState, BilibiliCredentialStatus, BilibiliDanmakuFormat,
-        BilibiliDownloadMode, BilibiliDownloadOptions, BilibiliDownloadSpec, BilibiliLoginMethod,
-        BilibiliLoginSession, BilibiliPlaybackOptions, BilibiliPlaybackSession,
-        BilibiliPlaybackSpec, BilibiliPlaybackVariant, BilibiliRequestContext,
+        BilibiliAnimeTimetable, BilibiliApiMode,
+        BilibiliContentIdentity as ProtoBilibiliContentIdentity, BilibiliContentKind,
+        BilibiliCredentialProfile, BilibiliCredentialReadiness, BilibiliCredentialState,
+        BilibiliCredentialStatus, BilibiliDanmakuFormat, BilibiliDownloadMode,
+        BilibiliDownloadOptions, BilibiliDownloadSpec, BilibiliLoginMethod, BilibiliLoginSession,
+        BilibiliMoviePage, BilibiliPlaybackOptions, BilibiliPlaybackSession, BilibiliPlaybackSpec,
+        BilibiliPlaybackVariant, BilibiliRequestContext,
         BilibiliResolutionCandidate as ProtoBilibiliResolutionCandidate, BilibiliResolutionPage,
         BilibiliResolutionSession, BilibiliResolveResult,
         BilibiliResolvedCandidate as ProtoBilibiliResolvedCandidate, BilibiliSubtitleAiPolicy,
@@ -58,11 +60,12 @@ use crate::{
         CheckHealthRequest, CloseHlsPlaybackContextRequest, CloseHlsPlaybackContextResponse,
         CreateBilibiliPlaybackTaskRequest, CreateBilibiliPlaybackTaskV2Request,
         CreateBilibiliTaskRequest, CreateBilibiliTaskV2Request, DeleteLibraryItemRequest,
-        DeleteLibraryItemResponse, GetBilibiliCredentialStatusRequest,
-        GetBilibiliLoginSessionRequest, GetHlsCacheStatusRequest, GetHlsPlaybackReadinessRequest,
-        GetHlsRenditionCatalogRequest, GetLibraryItemRequest, GetMediaDirectorySettingsRequest,
-        GetPlaybackSourceRequest, GetResolverSettingsRequest, GetServerInfoRequest, GetTaskRequest,
-        HealthState, HealthStatus, HlsCacheEvictionSummary as ProtoHlsCacheEvictionSummary,
+        DeleteLibraryItemResponse, GetBilibiliAnimeTimetableRequest,
+        GetBilibiliCredentialStatusRequest, GetBilibiliLoginSessionRequest,
+        GetHlsCacheStatusRequest, GetHlsPlaybackReadinessRequest, GetHlsRenditionCatalogRequest,
+        GetLibraryItemRequest, GetMediaDirectorySettingsRequest, GetPlaybackSourceRequest,
+        GetResolverSettingsRequest, GetServerInfoRequest, GetTaskRequest, HealthState,
+        HealthStatus, HlsCacheEvictionSummary as ProtoHlsCacheEvictionSummary,
         HlsCacheFillFailureKind, HlsCacheFillState, HlsCacheFillStatus, HlsCacheStatus,
         HlsOriginSupplyEvidence, HlsPlaybackActivityState as ProtoHlsPlaybackActivityState,
         HlsPlaybackCacheReason, HlsPlaybackCacheState, HlsPlaybackContextTicket,
@@ -70,17 +73,17 @@ use crate::{
         HlsWeakNetworkStatus, LanTranscodingPlan, LanTranscodingPlanState,
         LanTranscodingRuntimeState as ProtoLanTranscodingRuntimeState, LanTranscodingStatus,
         LibraryItem, LibrarySource, ListBilibiliCredentialProfilesRequest,
-        ListBilibiliCredentialProfilesResponse, ListBilibiliResolutionCandidatesRequest,
-        ListCacheRootsRequest, ListCacheRootsResponse, ListLibraryItemsRequest,
-        ListLibraryItemsResponse, ListTaskResultsRequest, ListTaskResultsResponse,
-        MediaDirectorySettingsSnapshot, OpenHlsPlaybackContextRequest, PageInfo,
-        PlaybackProgressIntent as ProtoPlaybackProgressIntent, PlaybackProtocol, PlaybackSource,
-        ReportPlaybackProgressRequest, ReportPlaybackProgressResponse, RescanLibraryRequest,
-        RescanLibraryResponse, ResolveBilibiliInputRequest, ResolverCustomEndpoint,
-        ResolverEndpoint, ResolverSettingsSnapshot as ProtoResolverSettingsSnapshot,
-        ServerCapability, ServerInfo, StartBilibiliLoginSessionRequest,
-        StartBilibiliResolutionRequest, Task, TaskEvent, TaskKind, TaskState,
-        UpdateHlsPlaybackContextRequest, UpdateMediaDirectorySettingsRequest,
+        ListBilibiliCredentialProfilesResponse, ListBilibiliMoviesRequest,
+        ListBilibiliResolutionCandidatesRequest, ListCacheRootsRequest, ListCacheRootsResponse,
+        ListLibraryItemsRequest, ListLibraryItemsResponse, ListTaskResultsRequest,
+        ListTaskResultsResponse, MediaDirectorySettingsSnapshot, OpenHlsPlaybackContextRequest,
+        PageInfo, PlaybackProgressIntent as ProtoPlaybackProgressIntent, PlaybackProtocol,
+        PlaybackSource, ReportPlaybackProgressRequest, ReportPlaybackProgressResponse,
+        RescanLibraryRequest, RescanLibraryResponse, ResolveBilibiliInputRequest,
+        ResolverCustomEndpoint, ResolverEndpoint,
+        ResolverSettingsSnapshot as ProtoResolverSettingsSnapshot, ServerCapability, ServerInfo,
+        StartBilibiliLoginSessionRequest, StartBilibiliResolutionRequest, Task, TaskEvent,
+        TaskKind, TaskState, UpdateHlsPlaybackContextRequest, UpdateMediaDirectorySettingsRequest,
         UpdateResolverSettingsRequest, WatchTasksRequest, cache_service_server::CacheService,
         library_service_server::LibraryService, server_service_server::ServerService,
         task_service_server::TaskService,
@@ -163,6 +166,17 @@ const TASK_OUTPUT_READ_RECOVERY_WAIT: Duration = Duration::from_millis(500);
 const BILIBILI_RESOLUTION_BLOCKING_ADMISSION_TIMEOUT: Duration = Duration::from_secs(1);
 const RESOLVER_SETTINGS_BLOCKING_ADMISSION_TIMEOUT: Duration = Duration::from_secs(1);
 const RESOLVER_SETTINGS_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
+
+fn pgc_browse_status(error: PgcBrowseError) -> Status {
+    match error {
+        PgcBrowseError::InvalidPage => {
+            Status::invalid_argument("Movie catalog page must be between 0 and 1000.")
+        }
+        PgcBrowseError::InvalidUpstreamPagination | PgcBrowseError::UpstreamUnavailable => {
+            Status::unavailable("Bilibili public catalog is temporarily unavailable.")
+        }
+    }
+}
 
 fn local_library_item_delete_available(options: &CacheServerOptions) -> bool {
     options.allow_library_item_delete && cfg!(unix)
@@ -247,6 +261,8 @@ impl ServerService for ServerGrpcService {
         if self.state.tasks.persistence_available() {
             info.capabilities
                 .push(ServerCapability::BilibiliResolutionV2.into());
+            info.capabilities
+                .push(ServerCapability::BilibiliPgcBrowse.into());
         }
         if self.state.library.supports_http_range_playback() {
             info.capabilities.push(ServerCapability::HttpRange.into());
@@ -1979,6 +1995,32 @@ fn spawn_bilibili_resolution_reaper(
 #[tonic::async_trait]
 impl TaskService for TaskGrpcService {
     type WatchTasksStream = Pin<Box<dyn Stream<Item = Result<TaskEvent, Status>> + Send + 'static>>;
+
+    async fn get_bilibili_anime_timetable(
+        &self,
+        _request: Request<GetBilibiliAnimeTimetableRequest>,
+    ) -> Result<Response<BilibiliAnimeTimetable>, Status> {
+        self.require_bilibili_resolution_v2()?;
+        self.state
+            .bilibili_pgc_browse
+            .anime_timetable()
+            .await
+            .map(Response::new)
+            .map_err(pgc_browse_status)
+    }
+
+    async fn list_bilibili_movies(
+        &self,
+        request: Request<ListBilibiliMoviesRequest>,
+    ) -> Result<Response<BilibiliMoviePage>, Status> {
+        self.require_bilibili_resolution_v2()?;
+        self.state
+            .bilibili_pgc_browse
+            .movies(request.into_inner().page)
+            .await
+            .map(Response::new)
+            .map_err(pgc_browse_status)
+    }
 
     async fn resolve_bilibili_input(
         &self,
@@ -7146,6 +7188,10 @@ mod tests {
         );
         assert!(
             info.capabilities
+                .contains(&(ServerCapability::BilibiliPgcBrowse as i32))
+        );
+        assert!(
+            info.capabilities
                 .contains(&(ServerCapability::BilibiliTaskSelection as i32))
         );
         assert!(
@@ -7178,6 +7224,49 @@ mod tests {
             info.capabilities
                 .contains(&(ServerCapability::BilibiliExecutionV2 as i32))
         );
+    }
+
+    #[tokio::test]
+    async fn pgc_browse_is_unavailable_without_resolution_v2() {
+        let temp = tempfile::tempdir().expect("temp dir should be created");
+        let task_state_path = temp.path().join("tasks-directory");
+        std::fs::create_dir(&task_state_path).expect("task state blocker should be created");
+        let state = AppState::new(CacheServerOptions {
+            root_path: initialized_cache_root(&temp),
+            task_state_path,
+            bilibili_worker_enabled: false,
+            ..CacheServerOptions::default()
+        });
+        assert!(!state.tasks.persistence_available());
+
+        let server = ServerGrpcService::new(state.clone());
+        let info = server
+            .get_server_info(Request::new(GetServerInfoRequest {}))
+            .await
+            .expect("server info should succeed")
+            .into_inner();
+        assert!(
+            !info
+                .capabilities
+                .contains(&(ServerCapability::BilibiliResolutionV2 as i32))
+        );
+        assert!(
+            !info
+                .capabilities
+                .contains(&(ServerCapability::BilibiliPgcBrowse as i32))
+        );
+
+        let tasks = TaskGrpcService::new(state);
+        let timetable_error = tasks
+            .get_bilibili_anime_timetable(Request::new(GetBilibiliAnimeTimetableRequest {}))
+            .await
+            .expect_err("timetable must require resolution v2");
+        assert_eq!(tonic::Code::FailedPrecondition, timetable_error.code());
+        let movies_error = tasks
+            .list_bilibili_movies(Request::new(ListBilibiliMoviesRequest { page: 0 }))
+            .await
+            .expect_err("movie browse must require resolution v2");
+        assert_eq!(tonic::Code::FailedPrecondition, movies_error.code());
     }
 
     #[tokio::test]
