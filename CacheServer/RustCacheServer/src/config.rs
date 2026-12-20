@@ -28,6 +28,7 @@ pub struct CacheServerOptions {
     pub lan_media_browse_roots: Vec<PathBuf>,
     pub grpc_listen_url: String,
     pub media_listen_url: String,
+    pub lan_listen_interface: Option<String>,
     pub public_media_base_uri: Option<String>,
     pub bonjour_enabled: bool,
     pub task_state_path: PathBuf,
@@ -94,6 +95,7 @@ impl Default for CacheServerOptions {
             lan_media_browse_roots: Vec::new(),
             grpc_listen_url: "http://localhost:50051".to_owned(),
             media_listen_url: "http://localhost:38686".to_owned(),
+            lan_listen_interface: None,
             public_media_base_uri: None,
             bonjour_enabled: true,
             task_state_path: state_path.join("tasks.json"),
@@ -162,6 +164,14 @@ impl CacheServerOptions {
             return Err(ConfigError::new(
                 "gRPC and media listen URLs must use distinct ports in this slice.",
             ));
+        }
+        if let Some(interface) = self.lan_listen_interface.as_deref() {
+            validate_lan_dhcp_config(
+                interface,
+                &grpc_url,
+                &media_url,
+                self.public_media_base_uri.as_deref(),
+            )?;
         }
         if self.bilibili_worker_max_concurrent_tasks == 0 {
             return Err(ConfigError::new(
@@ -471,6 +481,7 @@ impl CacheServerOptions {
             }
             "Cache:GrpcListenUrl" => self.grpc_listen_url = value,
             "Cache:MediaListenUrl" => self.media_listen_url = value,
+            "Cache:LanListenInterface" => self.lan_listen_interface = Some(value),
             "Cache:PublicMediaBaseUri" => self.public_media_base_uri = Some(value),
             "Cache:BonjourEnabled" => self.bonjour_enabled = parse_bool(&value)?,
             "Cache:TaskStatePath" => self.task_state_path = PathBuf::from(value),
@@ -651,6 +662,72 @@ fn validate_public_media_base_uri(value: &str) -> Result<(), ConfigError> {
     {
         return Err(ConfigError::new(
             "Public media base URI must not contain userinfo, a query, or a fragment.",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_lan_dhcp_config(
+    interface: &str,
+    grpc_url: &Url,
+    media_url: &Url,
+    public_media_base_uri: Option<&str>,
+) -> Result<(), ConfigError> {
+    if interface.is_empty()
+        || interface.len() > 32
+        || !interface
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
+    {
+        return Err(ConfigError::new(
+            "LAN listen interface must be 1 to 32 ASCII letters, digits, dots, hyphens, or underscores.",
+        ));
+    }
+
+    for (name, url) in [("gRPC", grpc_url), ("media", media_url)] {
+        if url.host_str() != Some("localhost")
+            || url.path() != "/"
+            || url.username() != ""
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+            || url.port().is_none_or(|port| port == 0)
+        {
+            return Err(ConfigError::new(format!(
+                "LAN DHCP {name} listen URL must be http://localhost:<nonzero-port> with no path, userinfo, query, or fragment.",
+            )));
+        }
+    }
+
+    let media_port = media_url.port().expect("validated media port");
+    let public_media_base_uri = public_media_base_uri.ok_or_else(|| {
+        ConfigError::new("LAN DHCP mode requires an explicit PublicMediaBaseUri.")
+    })?;
+    let public_url = Url::parse(public_media_base_uri)
+        .map_err(|_| ConfigError::new("LAN DHCP PublicMediaBaseUri must be a valid HTTP URL."))?;
+    let host = public_url.host_str().unwrap_or_default();
+    let valid_local_host = host.len() <= 253
+        && host.strip_suffix(".local").is_some_and(|hostname| {
+            hostname.split('.').all(|label| {
+                (1..=63).contains(&label.len())
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+            })
+        });
+    if public_url.scheme() != "http"
+        || !valid_local_host
+        || public_url.port() != Some(media_port)
+        || public_url.path() != "/"
+        || !public_url.username().is_empty()
+        || public_url.password().is_some()
+        || public_url.query().is_some()
+        || public_url.fragment().is_some()
+    {
+        return Err(ConfigError::new(
+            "LAN DHCP PublicMediaBaseUri must be http://<hostname>.local:<media-port> with no path, userinfo, query, or fragment.",
         ));
     }
     Ok(())
@@ -1118,6 +1195,7 @@ mod tests {
         let defaults = CacheServerOptions::default();
         assert_eq!("http://localhost:50051", defaults.grpc_listen_url);
         assert_eq!("http://localhost:38686", defaults.media_listen_url);
+        assert_eq!(None, defaults.lan_listen_interface);
 
         let legacy_override = CacheServerOptions::from_args([
             "--Cache:MediaListenUrl".to_owned(),
@@ -1128,6 +1206,114 @@ mod tests {
             .validate()
             .expect("explicit legacy media port remains supported");
         assert_eq!("http://localhost:8080", legacy_override.media_listen_url);
+    }
+
+    #[test]
+    fn parses_lan_listen_interface_option() {
+        let options = CacheServerOptions::from_args([
+            "--Cache:LanListenInterface".to_owned(),
+            "en0".to_owned(),
+            "--Cache:PublicMediaBaseUri".to_owned(),
+            "http://media-host.local:38686".to_owned(),
+        ])
+        .expect("LAN interface option should parse");
+
+        assert_eq!(Some("en0".to_owned()), options.lan_listen_interface);
+    }
+
+    #[test]
+    fn lan_dhcp_config_requires_valid_interface_and_matching_local_media_uri() {
+        let valid = CacheServerOptions {
+            lan_listen_interface: Some("en0.1_test-2".to_owned()),
+            public_media_base_uri: Some("http://media-host.local:38686".to_owned()),
+            ..CacheServerOptions::default()
+        };
+        valid.validate().expect("valid LAN DHCP config should pass");
+
+        let invalid_interfaces = [
+            "",
+            "en 0",
+            "en0/1",
+            "éthernet",
+            "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        ];
+        for interface in invalid_interfaces {
+            let options = CacheServerOptions {
+                lan_listen_interface: Some(interface.to_owned()),
+                public_media_base_uri: Some("http://media-host.local:38686".to_owned()),
+                ..CacheServerOptions::default()
+            };
+            assert!(
+                options.validate().is_err(),
+                "accepted interface {interface:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn lan_dhcp_config_rejects_missing_or_invalid_public_media_uri() {
+        let invalid_uris = [
+            None,
+            Some("http://media-host.example:38686"),
+            Some("http://192.168.1.2:38686"),
+            Some("http://*.local:38686"),
+            Some("http://.local:38686"),
+            Some("http://media..local:38686"),
+            Some("http://-media.local:38686"),
+            Some("http://media_.local:38686"),
+            Some("http://media-host.local:38687"),
+            Some("http://media-host.local:0"),
+            Some("http://media-host.local"),
+            Some("https://media-host.local:38686"),
+            Some("http://user@media-host.local:38686"),
+            Some("http://media-host.local:38686/prefix"),
+            Some("http://media-host.local:38686/?query=1"),
+            Some("http://media-host.local:38686/#fragment"),
+        ];
+        for uri in invalid_uris {
+            let options = CacheServerOptions {
+                lan_listen_interface: Some("en0".to_owned()),
+                public_media_base_uri: uri.map(str::to_owned),
+                ..CacheServerOptions::default()
+            };
+            assert!(options.validate().is_err(), "accepted public URI {uri:?}");
+        }
+    }
+
+    #[test]
+    fn lan_dhcp_config_requires_localhost_root_listeners_with_nonzero_ports() {
+        let invalid_listeners = [
+            ("http://127.0.0.1:50051", "http://localhost:38686"),
+            ("http://localhost:0", "http://localhost:38686"),
+            ("http://localhost:50051/path", "http://localhost:38686"),
+            ("http://localhost:50051", "http://localhost:0"),
+            ("http://localhost:50051", "http://localhost:38686/path"),
+        ];
+        for (grpc_listen_url, media_listen_url) in invalid_listeners {
+            let options = CacheServerOptions {
+                lan_listen_interface: Some("en0".to_owned()),
+                grpc_listen_url: grpc_listen_url.to_owned(),
+                media_listen_url: media_listen_url.to_owned(),
+                public_media_base_uri: Some("http://media-host.local:38686".to_owned()),
+                ..CacheServerOptions::default()
+            };
+            assert!(
+                options.validate().is_err(),
+                "accepted listeners {grpc_listen_url}, {media_listen_url}"
+            );
+        }
+    }
+
+    #[test]
+    fn static_mode_preserves_explicit_bind_hosts_and_legacy_media_urls() {
+        let options = CacheServerOptions {
+            grpc_listen_url: "http://127.0.0.1:50051".to_owned(),
+            media_listen_url: "http://0.0.0.0:8080".to_owned(),
+            ..CacheServerOptions::default()
+        };
+        options
+            .validate()
+            .expect("static mode should preserve legacy URL behavior");
     }
 
     #[test]

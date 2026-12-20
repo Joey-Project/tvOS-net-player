@@ -2121,6 +2121,7 @@ dependencies = [
  "futures-util",
  "http",
  "httpdate",
+ "if-addrs",
  "icu_properties",
  "libc",
  "mdns-sd",

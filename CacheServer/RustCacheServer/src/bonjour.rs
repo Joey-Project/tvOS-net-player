@@ -1,4 +1,8 @@
-use std::{collections::BTreeSet, net::IpAddr, time::Duration};
+use std::{
+    collections::BTreeSet,
+    net::{IpAddr, Ipv4Addr},
+    time::Duration,
+};
 
 use mdns_sd::{ServiceDaemon, ServiceInfo};
 use url::Url;
@@ -13,6 +17,8 @@ const HOST_LABEL_MAX_BYTES: usize = 63;
 pub struct BonjourAdvertisement {
     daemon: ServiceDaemon,
     fullname: String,
+    registered: bool,
+    lan_addresses: Option<BTreeSet<Ipv4Addr>>,
 }
 
 impl BonjourAdvertisement {
@@ -28,15 +34,74 @@ impl BonjourAdvertisement {
         let fullname = service_info.get_fullname().to_owned();
         let daemon = ServiceDaemon::new()?;
         daemon.register(service_info)?;
-        Ok(Some(Self { daemon, fullname }))
+        Ok(Some(Self {
+            daemon,
+            fullname,
+            registered: true,
+            lan_addresses: None,
+        }))
+    }
+
+    pub fn start_lan(
+        options: &CacheServerOptions,
+        addresses: &BTreeSet<Ipv4Addr>,
+    ) -> Result<Option<Self>, Box<dyn std::error::Error>> {
+        if !options.bonjour_enabled || addresses.is_empty() {
+            return Ok(None);
+        }
+
+        let service_info = build_lan_service_info(options, addresses)?;
+        let fullname = service_info.get_fullname().to_owned();
+        let daemon = ServiceDaemon::new()?;
+        daemon.register(service_info)?;
+        Ok(Some(Self {
+            daemon,
+            fullname,
+            registered: true,
+            lan_addresses: Some(addresses.clone()),
+        }))
+    }
+
+    pub fn update_lan_addresses(
+        &mut self,
+        options: &CacheServerOptions,
+        addresses: &BTreeSet<Ipv4Addr>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        if self.lan_addresses.as_ref() == Some(addresses) {
+            return Ok(());
+        }
+
+        let next_service = if addresses.is_empty() {
+            None
+        } else {
+            Some(build_lan_service_info(options, addresses)?)
+        };
+        self.unregister()?;
+        if let Some(service_info) = next_service {
+            if let Err(error) = self.daemon.register(service_info) {
+                self.lan_addresses = Some(BTreeSet::new());
+                return Err(Box::new(error));
+            }
+            self.registered = true;
+        }
+        self.lan_addresses = Some(addresses.clone());
+        Ok(())
+    }
+
+    fn unregister(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+        if !self.registered {
+            return Ok(());
+        }
+        let receiver = self.daemon.unregister(&self.fullname)?;
+        let _ = receiver.recv_timeout(UNREGISTER_TIMEOUT);
+        self.registered = false;
+        Ok(())
     }
 }
 
 impl Drop for BonjourAdvertisement {
     fn drop(&mut self) {
-        if let Ok(receiver) = self.daemon.unregister(&self.fullname) {
-            let _ = receiver.recv_timeout(UNREGISTER_TIMEOUT);
-        }
+        let _ = self.unregister();
         let _ = self.daemon.shutdown();
     }
 }
@@ -76,6 +141,38 @@ pub fn build_service_info(
             &properties[..],
         )?),
     }
+}
+
+pub fn build_lan_service_info(
+    options: &CacheServerOptions,
+    addresses: &BTreeSet<Ipv4Addr>,
+) -> Result<ServiceInfo, Box<dyn std::error::Error>> {
+    let grpc_url = parse_listen_url(&options.grpc_listen_url)?;
+    let port = grpc_url
+        .port_or_known_default()
+        .ok_or_else(|| ConfigError::new("missing gRPC listen port for Bonjour"))?;
+    let instance_name = service_instance_name(&options.server_name, &options.server_id);
+    let host_name = service_host_name(&options.server_id);
+    let version = env!("CARGO_PKG_VERSION");
+    let properties = [
+        ("server_id", options.server_id.as_str()),
+        ("server_name", options.server_name.as_str()),
+        ("version", version),
+    ];
+    let addresses = addresses
+        .iter()
+        .map(Ipv4Addr::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+
+    Ok(ServiceInfo::new(
+        BONJOUR_SERVICE_TYPE,
+        &instance_name,
+        &host_name,
+        addresses,
+        port,
+        &properties[..],
+    )?)
 }
 
 fn parse_listen_url(value: &str) -> Result<Url, ConfigError> {
@@ -331,6 +428,29 @@ mod tests {
                 .contains(&std::net::IpAddr::from([192, 168, 1, 10]))
         );
         assert_eq!(1, service.get_addresses().len());
+    }
+
+    #[test]
+    fn lan_service_info_contains_only_live_paired_addresses() {
+        let options = CacheServerOptions {
+            grpc_listen_url: "http://localhost:51051".to_owned(),
+            ..CacheServerOptions::default()
+        };
+        let addresses =
+            BTreeSet::from([Ipv4Addr::new(192, 168, 1, 10), Ipv4Addr::new(10, 0, 0, 12)]);
+
+        let service =
+            build_lan_service_info(&options, &addresses).expect("LAN service info should build");
+
+        assert!(!service.is_addr_auto());
+        assert_eq!(51051, service.get_port());
+        assert_eq!(
+            BTreeSet::from([
+                IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)),
+                IpAddr::V4(Ipv4Addr::new(10, 0, 0, 12)),
+            ]),
+            service.get_addresses().iter().copied().collect()
+        );
     }
 
     #[test]
