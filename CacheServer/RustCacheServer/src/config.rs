@@ -691,15 +691,17 @@ fn validate_lan_dhcp_config(
             || url.password().is_some()
             || url.query().is_some()
             || url.fragment().is_some()
-            || url.port().is_none_or(|port| port == 0)
+            || url.port_or_known_default().is_none_or(|port| port == 0)
         {
             return Err(ConfigError::new(format!(
-                "LAN DHCP {name} listen URL must be http://localhost:<nonzero-port> with no path, userinfo, query, or fragment.",
+                "LAN DHCP {name} listen URL must be http://localhost with a nonzero effective port and no path, userinfo, query, or fragment.",
             )));
         }
     }
 
-    let media_port = media_url.port().expect("validated media port");
+    let media_port = media_url
+        .port_or_known_default()
+        .expect("validated media port");
     let public_media_base_uri = public_media_base_uri.ok_or_else(|| {
         ConfigError::new("LAN DHCP mode requires an explicit PublicMediaBaseUri.")
     })?;
@@ -719,7 +721,7 @@ fn validate_lan_dhcp_config(
         });
     if public_url.scheme() != "http"
         || !valid_local_host
-        || public_url.port() != Some(media_port)
+        || public_url.port_or_known_default() != Some(media_port)
         || public_url.path() != "/"
         || !public_url.username().is_empty()
         || public_url.password().is_some()
@@ -727,7 +729,7 @@ fn validate_lan_dhcp_config(
         || public_url.fragment().is_some()
     {
         return Err(ConfigError::new(
-            "LAN DHCP PublicMediaBaseUri must be http://<hostname>.local:<media-port> with no path, userinfo, query, or fragment.",
+            "LAN DHCP PublicMediaBaseUri must be http://<hostname>.local with the media port and no path, userinfo, query, or fragment.",
         ));
     }
     Ok(())
@@ -1302,6 +1304,72 @@ mod tests {
                 "accepted listeners {grpc_listen_url}, {media_listen_url}"
             );
         }
+    }
+
+    #[test]
+    fn lan_dhcp_config_accepts_http_default_port_for_media_listener() {
+        let options = CacheServerOptions {
+            lan_listen_interface: Some("en0".to_owned()),
+            media_listen_url: "http://localhost".to_owned(),
+            public_media_base_uri: Some("http://media-host.local:80".to_owned()),
+            ..CacheServerOptions::default()
+        };
+        options
+            .validate()
+            .expect("implicit media port 80 should match explicit public port 80");
+    }
+
+    #[test]
+    fn lan_dhcp_config_accepts_explicit_http_default_media_port() {
+        let options = CacheServerOptions {
+            lan_listen_interface: Some("en0".to_owned()),
+            media_listen_url: "http://localhost:80".to_owned(),
+            public_media_base_uri: Some("http://media-host.local".to_owned()),
+            ..CacheServerOptions::default()
+        };
+        options
+            .validate()
+            .expect("explicit media port 80 should match implicit public port 80");
+    }
+
+    #[test]
+    fn lan_dhcp_config_accepts_http_default_port_for_grpc_listener() {
+        let options = CacheServerOptions {
+            lan_listen_interface: Some("en0".to_owned()),
+            grpc_listen_url: "http://localhost:80".to_owned(),
+            media_listen_url: "http://localhost:38686".to_owned(),
+            public_media_base_uri: Some("http://media-host.local:38686".to_owned()),
+            ..CacheServerOptions::default()
+        };
+        options
+            .validate()
+            .expect("explicit gRPC port 80 should remain distinct from the media port");
+    }
+
+    #[test]
+    fn lan_dhcp_config_rejects_implicit_public_port_for_non_80_media_and_duplicate_effective_ports()
+    {
+        let non_80_media = CacheServerOptions {
+            lan_listen_interface: Some("en0".to_owned()),
+            public_media_base_uri: Some("http://media-host.local".to_owned()),
+            ..CacheServerOptions::default()
+        };
+        assert!(
+            non_80_media.validate().is_err(),
+            "implicit public port 80 must not match media port 38686"
+        );
+
+        let duplicate_ports = CacheServerOptions {
+            lan_listen_interface: Some("en0".to_owned()),
+            grpc_listen_url: "http://localhost".to_owned(),
+            media_listen_url: "http://localhost:80".to_owned(),
+            public_media_base_uri: Some("http://media-host.local".to_owned()),
+            ..CacheServerOptions::default()
+        };
+        assert!(
+            duplicate_ports.validate().is_err(),
+            "implicit and explicit port 80 must count as duplicate listener ports"
+        );
     }
 
     #[test]
