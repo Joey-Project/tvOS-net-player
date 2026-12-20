@@ -2503,7 +2503,7 @@ public final class BilibiliTaskViewModel: ObservableObject {
         guard let sequence = activePgcResolutionSequence, sequence == operationSequence else { return }
         operationSequence += 1
         activePgcResolutionSequence = nil
-        isResolving = false
+        discardStaleResolveSubmission(statusMessage: "Season selection cancelled.")
     }
 
     private func resolveInputWithoutSubmitting(
@@ -2557,7 +2557,7 @@ public final class BilibiliTaskViewModel: ObservableObject {
             }
 
             guard !Task.isCancelled || !requiresExplicitCandidateSelection else {
-                discardStaleResolveSubmission(statusMessage: "Season selection cancelled.")
+                invalidatePgcResolution()
                 return false
             }
             guard currentSubmissionMatches(source: source, options: options) else {
@@ -2595,7 +2595,7 @@ public final class BilibiliTaskViewModel: ObservableObject {
             }
 
             guard !Task.isCancelled || !requiresExplicitCandidateSelection else {
-                discardStaleResolveSubmission(statusMessage: "Season selection cancelled.")
+                invalidatePgcResolution()
                 return false
             }
             guard currentSubmissionMatches(source: source, options: options) else {

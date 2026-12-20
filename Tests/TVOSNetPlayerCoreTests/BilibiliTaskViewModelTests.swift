@@ -1736,6 +1736,7 @@ final class BilibiliTaskViewModelTests: XCTestCase {
         XCTAssertFalse(didResolve)
         XCTAssertFalse(model.isResolving)
         XCTAssertFalse(model.isWaitingForCandidateSelection)
+        XCTAssertTrue(model.canSubmit)
         XCTAssertTrue(model.resolvedCandidates.isEmpty)
         XCTAssertNil(model.errorMessage)
         XCTAssertNil(model.currentTask)
@@ -1767,6 +1768,7 @@ final class BilibiliTaskViewModelTests: XCTestCase {
 
         model.invalidatePgcResolution()
         XCTAssertFalse(model.isResolving)
+        XCTAssertTrue(model.canSubmit)
         await client.setSuspendsResolveResponses(false)
 
         let secondResolved = await model.resolvePgcSeason(
