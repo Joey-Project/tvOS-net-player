@@ -38,8 +38,12 @@ struct ContentView: View {
     @State private var isPlaybackPresentationPending = false
     @State private var playbackReturnTab: HomeTab = .cache
     @State private var playbackReturnFocus: FocusedControl = .cacheLibraryOpen
+    @State private var retainedFullscreenPosition: RetainedFullscreenPosition?
+    @State private var fullscreenResumeAttempt: FullscreenResumeAttempt?
+    @State private var fullscreenResumeFailure: String?
     @FocusState private var focusedControl: FocusedControl?
     private let autoDiscoveryRetryDelay: Duration = .seconds(30)
+    private let fullscreenResumePositionTolerance: TimeInterval = 0.35
 
     init(
         model: PlayerViewModel,
@@ -102,6 +106,18 @@ struct ContentView: View {
         case playbackToggleButton
         case playbackSkipBackwardButton
         case playbackSkipForwardButton
+        case retryFullscreenResume
+    }
+
+    private struct RetainedFullscreenPosition {
+        let player: AVPlayer
+        let item: AVPlayerItem
+        let seconds: TimeInterval
+    }
+
+    private struct FullscreenResumeAttempt: Identifiable {
+        let id = UUID()
+        let checkpoint: RetainedFullscreenPosition
     }
 
     private enum PgcBrowseList: String, Identifiable, Equatable {
@@ -446,6 +462,9 @@ struct ContentView: View {
 
     private func dismissFullscreen(_ route: FullscreenRoute) {
         guard activeFullscreen == route else { return }
+        if route == .player {
+            captureFullscreenPosition(from: model.player)
+        }
         activeFullscreen = nil
     }
 
@@ -462,6 +481,8 @@ struct ContentView: View {
             focusedControl = .bilibiliResultsOpen
         case .player:
             pauseAndCheckpointPlayback()
+            fullscreenResumeAttempt = nil
+            fullscreenResumeFailure = nil
             isPlaybackPresentationPending = false
             selectedHomeTab = playbackReturnTab
             focusedControl = playbackReturnFocus
@@ -502,12 +523,134 @@ struct ContentView: View {
 
     private func resumeActivePlayback() {
         guard canResumeActivePlayback, activeFullscreen == nil else { return }
-        if model.playbackState == .paused {
-            model.togglePlayback()
+        if let checkpoint = retainedFullscreenPosition,
+            model.player === checkpoint.player,
+            checkpoint.player.currentItem === checkpoint.item
+        {
+            checkpoint.player.pause()
+            fullscreenResumeFailure = nil
+            fullscreenResumeAttempt = FullscreenResumeAttempt(checkpoint: checkpoint)
+        } else {
+            retainedFullscreenPosition = nil
+            fullscreenResumeAttempt = nil
+            fullscreenResumeFailure = nil
+            if model.playbackState == .paused {
+                model.togglePlayback()
+            }
         }
         playbackReturnTab = selectedHomeTab
         playbackReturnFocus = .resumeActivePlayback(selectedHomeTab)
         activeFullscreen = .player
+    }
+
+    private func captureFullscreenPosition(from player: AVPlayer?) {
+        guard let player, model.player === player, let item = player.currentItem else { return }
+        player.pause()
+        guard model.player === player, player.currentItem === item else { return }
+        if retainedFullscreenPosition?.player === player,
+            retainedFullscreenPosition?.item === item
+        {
+            return
+        }
+        let seconds = player.currentTime().seconds
+        guard seconds.isFinite, seconds >= 0 else { return }
+        retainedFullscreenPosition = RetainedFullscreenPosition(
+            player: player,
+            item: item,
+            seconds: seconds
+        )
+    }
+
+    private func restoreFullscreenPosition(_ attempt: FullscreenResumeAttempt) async {
+        let checkpoint = attempt.checkpoint
+        guard isCurrentFullscreenResumeAttempt(attempt),
+            model.player === checkpoint.player,
+            checkpoint.player.currentItem === checkpoint.item
+        else {
+            failFullscreenResume(attempt, message: "The active media changed before its position could be restored.")
+            return
+        }
+
+        let player = checkpoint.player
+        let item = checkpoint.item
+        player.pause()
+        let currentSeconds = player.currentTime().seconds
+        if currentSeconds.isFinite,
+            abs(currentSeconds - checkpoint.seconds) <= fullscreenResumePositionTolerance
+        {
+            completeFullscreenResume(attempt)
+            return
+        }
+
+        guard item.status == .readyToPlay,
+            item.seekableTimeRanges.contains(where: { value in
+                let range = value.timeRangeValue
+                let start = range.start.seconds
+                let end = CMTimeRangeGetEnd(range).seconds
+                return start.isFinite && end.isFinite && checkpoint.seconds >= start && checkpoint.seconds <= end
+            })
+        else {
+            failFullscreenResume(attempt, message: "This item cannot seek to the saved position.")
+            return
+        }
+
+        let target = CMTime(seconds: checkpoint.seconds, preferredTimescale: 600)
+        let finished = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+            player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { finished in
+                continuation.resume(returning: finished)
+            }
+        }
+
+        guard !Task.isCancelled,
+            isCurrentFullscreenResumeAttempt(attempt),
+            model.player === player,
+            player.currentItem === item
+        else {
+            return
+        }
+        let restoredSeconds = player.currentTime().seconds
+        guard finished,
+            restoredSeconds.isFinite,
+            abs(restoredSeconds - checkpoint.seconds) <= fullscreenResumePositionTolerance
+        else {
+            failFullscreenResume(attempt, message: "The saved-position seek did not reach the retained position.")
+            return
+        }
+
+        completeFullscreenResume(attempt)
+    }
+
+    private func completeFullscreenResume(_ attempt: FullscreenResumeAttempt) {
+        guard isCurrentFullscreenResumeAttempt(attempt),
+            model.player === attempt.checkpoint.player,
+            attempt.checkpoint.player.currentItem === attempt.checkpoint.item
+        else {
+            return
+        }
+        retainedFullscreenPosition = nil
+        fullscreenResumeAttempt = nil
+        fullscreenResumeFailure = nil
+        model.togglePlayback()
+    }
+
+    private func isCurrentFullscreenResumeAttempt(_ attempt: FullscreenResumeAttempt) -> Bool {
+        activeFullscreen == .player && fullscreenResumeAttempt?.id == attempt.id
+    }
+
+    private func failFullscreenResume(_ attempt: FullscreenResumeAttempt, message: String) {
+        guard isCurrentFullscreenResumeAttempt(attempt) else { return }
+        let checkpoint = attempt.checkpoint
+        if model.player === checkpoint.player, checkpoint.player.currentItem === checkpoint.item {
+            checkpoint.player.pause()
+        }
+        fullscreenResumeFailure = message
+        focusedControl = .retryFullscreenResume
+    }
+
+    private func retryFullscreenResume() {
+        guard let attempt = fullscreenResumeAttempt else { return }
+        fullscreenResumeFailure = nil
+        fullscreenResumeAttempt = FullscreenResumeAttempt(checkpoint: attempt.checkpoint)
     }
 
     private func presentPendingPlaybackIfReady() {
@@ -1641,7 +1784,11 @@ struct ContentView: View {
         ZStack(alignment: .topLeading) {
             NativePlayerControllerRepresentable(
                 player: player,
-                model: model
+                model: model,
+                onRequestDismiss: {
+                    guard model.player === player else { return }
+                    dismissFullscreen(.player)
+                }
             )
             .ignoresSafeArea()
 
@@ -1664,15 +1811,42 @@ struct ContentView: View {
                     .padding(.leading, 64)
                     .allowsHitTesting(false)
             }
+
+            if let fullscreenResumeFailure {
+                VStack(alignment: .leading, spacing: 16) {
+                    Text("Playback position not restored")
+                        .font(.headline)
+                    Text(fullscreenResumeFailure)
+                        .font(.callout)
+                    Button(action: retryFullscreenResume) {
+                        Label("Retry Resume", systemImage: "arrow.clockwise")
+                    }
+                    .focused($focusedControl, equals: .retryFullscreenResume)
+                    .accessibilityIdentifier("fullscreen-resume-retry")
+                }
+                .padding(24)
+                .background(Color.black.opacity(0.9), in: RoundedRectangle(cornerRadius: 8))
+                .padding(.top, 48)
+                .padding(.leading, 64)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .accessibilityIdentifier("fullscreen-resume-failure")
+            }
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("player-fullscreen")
         .background(Color.black.ignoresSafeArea())
         .onExitCommand { dismissFullscreen(.player) }
+        .task(id: fullscreenResumeAttempt?.id) {
+            guard let attempt = fullscreenResumeAttempt else { return }
+            await restoreFullscreenPosition(attempt)
+        }
         .preferredColorScheme(.dark)
     }
 
     private func armPlaybackPresentation(returningTo tab: HomeTab, focus: FocusedControl) {
+        retainedFullscreenPosition = nil
+        fullscreenResumeAttempt = nil
+        fullscreenResumeFailure = nil
         playbackReturnTab = tab
         playbackReturnFocus = focus
         isPlaybackPresentationPending = true
@@ -1897,26 +2071,36 @@ struct ContentView: View {
 private struct NativePlayerControllerRepresentable: UIViewControllerRepresentable {
     let player: AVPlayer
     let model: PlayerViewModel
+    let onRequestDismiss: () -> Void
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(model: model)
+        Coordinator(model: model, onRequestDismiss: onRequestDismiss)
     }
 
     func makeUIViewController(context: Context) -> AVPlayerViewController {
         let controller = AVPlayerViewController()
         controller.player = player
         controller.showsPlaybackControls = true
+        controller.delegate = context.coordinator
         context.coordinator.observeDefaultRate(of: player)
         updateNativeSpeeds(on: controller)
         return controller
     }
 
     func updateUIViewController(_ controller: AVPlayerViewController, context: Context) {
+        context.coordinator.onRequestDismiss = onRequestDismiss
+        controller.delegate = context.coordinator
         if controller.player !== player {
             controller.player = player
         }
         context.coordinator.observeDefaultRate(of: player)
         updateNativeSpeeds(on: controller)
+    }
+
+    static func dismantleUIViewController(_ controller: AVPlayerViewController, coordinator: Coordinator) {
+        coordinator.onRequestDismiss = nil
+        controller.delegate = nil
+        controller.player = nil
     }
 
     private func updateNativeSpeeds(on controller: AVPlayerViewController) {
@@ -1936,13 +2120,26 @@ private struct NativePlayerControllerRepresentable: UIViewControllerRepresentabl
     }
 
     @MainActor
-    final class Coordinator {
+    final class Coordinator: NSObject, AVPlayerViewControllerDelegate {
         private let model: PlayerViewModel
+        var onRequestDismiss: (() -> Void)?
         private weak var observedPlayer: AVPlayer?
         private var rateObservation: NSKeyValueObservation?
 
-        init(model: PlayerViewModel) {
+        init(
+            model: PlayerViewModel,
+            onRequestDismiss: @escaping () -> Void
+        ) {
             self.model = model
+            self.onRequestDismiss = onRequestDismiss
+            super.init()
+        }
+
+        nonisolated func playerViewControllerShouldDismiss(_ playerViewController: AVPlayerViewController) -> Bool {
+            Task { @MainActor [weak self] in
+                self?.onRequestDismiss?()
+            }
+            return false
         }
 
         func observeDefaultRate(of player: AVPlayer) {
