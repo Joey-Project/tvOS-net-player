@@ -453,6 +453,7 @@ struct ContentView: View {
     }
 
     private func invalidatePgcResolution() {
+        bilibiliModel.invalidatePgcResolution()
         pgcResolutionTask?.cancel()
         pgcResolutionTask = nil
         pgcResolutionPresentationID = nil

@@ -1741,6 +1741,57 @@ final class BilibiliTaskViewModelTests: XCTestCase {
         XCTAssertNil(model.currentTask)
     }
 
+    func testInvalidatedPgcResolutionAllowsNewResolveAndIgnoresLateCompletion() async {
+        let firstSource = "https://www.bilibili.com/bangumi/play/ss12345"
+        let secondSource = "https://www.bilibili.com/bangumi/play/ss67890"
+        let client = FakeBilibiliCacheControlClient(
+            resolveResponses: [
+                .success(
+                    .fixture(
+                        source: secondSource,
+                        title: "New season",
+                        candidates: [.fixture(selectionID: "new:1", title: "New episode", index: 1)],
+                        defaultSelectionID: "new:1"
+                    ))
+            ],
+            createResponses: [],
+            suspendsResolveResponses: true
+        )
+        let model = BilibiliTaskViewModel(clientFactory: { _ in client })
+
+        let firstTask = Task {
+            await model.resolvePgcSeason(seasonID: 12345, serverAddressText: "mac-mini.local:50051")
+        }
+        await client.waitForResolveRequestCount(1)
+        XCTAssertTrue(model.isResolving)
+
+        model.invalidatePgcResolution()
+        XCTAssertFalse(model.isResolving)
+        await client.setSuspendsResolveResponses(false)
+
+        let secondResolved = await model.resolvePgcSeason(
+            seasonID: 67890,
+            serverAddressText: "mac-mini.local:50051"
+        )
+        XCTAssertTrue(secondResolved)
+        XCTAssertEqual(model.resolvedInput?.source, secondSource)
+        XCTAssertEqual(model.resolvedCandidates.map(\.title), ["New episode"])
+
+        await client.completeNextResolve(
+            with: .success(
+                .fixture(
+                    source: firstSource,
+                    title: "Stale season",
+                    candidates: [.fixture(selectionID: "stale:1", title: "Stale episode", index: 1)],
+                    defaultSelectionID: "stale:1"
+                )))
+        let firstResolved = await firstTask.value
+        XCTAssertFalse(firstResolved)
+        XCTAssertEqual(model.resolvedInput?.source, secondSource)
+        XCTAssertEqual(model.resolvedCandidates.map(\.title), ["New episode"])
+        XCTAssertFalse(model.isResolving)
+    }
+
     func testResolvePgcSeasonSingleCandidateRetryKeepsExplicitSelectionIdentity() async throws {
         let source = "https://www.bilibili.com/bangumi/play/ss12345"
         let candidate = BilibiliResolvedCandidate.fixture(

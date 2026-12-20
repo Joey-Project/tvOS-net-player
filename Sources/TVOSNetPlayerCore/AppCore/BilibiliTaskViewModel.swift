@@ -578,6 +578,7 @@ public final class BilibiliTaskViewModel: ObservableObject {
     private var watchReconciliationTask: Task<Void, Never>?
     private var watchReconciliationGeneration: Int?
     private var operationSequence = 0
+    private var activePgcResolutionSequence: Int?
     private var taskWatchGeneration = 0
     private var taskSnapshotGeneration = 0
     private var taskWatchActivityGeneration = 0
@@ -2498,6 +2499,13 @@ public final class BilibiliTaskViewModel: ObservableObject {
         )
     }
 
+    public func invalidatePgcResolution() {
+        guard let sequence = activePgcResolutionSequence, sequence == operationSequence else { return }
+        operationSequence += 1
+        activePgcResolutionSequence = nil
+        isResolving = false
+    }
+
     private func resolveInputWithoutSubmitting(
         source: String,
         endpoint: CacheServerEndpoint,
@@ -2511,6 +2519,8 @@ public final class BilibiliTaskViewModel: ObservableObject {
         candidatePageSequence += 1
         isLoadingMoreCandidates = false
         let sequence = operationSequence
+
+        activePgcResolutionSequence = requiresExplicitCandidateSelection ? sequence : nil
 
         if requiresExplicitCandidateSelection {
             clearResolutionSession()
@@ -2566,6 +2576,9 @@ public final class BilibiliTaskViewModel: ObservableObject {
                 options: options,
                 resetSelection: true
             )
+            if activePgcResolutionSequence == sequence {
+                activePgcResolutionSequence = nil
+            }
             isResolving = false
 
             if page.totalSize == 0 {
@@ -2591,6 +2604,9 @@ public final class BilibiliTaskViewModel: ObservableObject {
             }
 
             currentTask = nil
+            if activePgcResolutionSequence == sequence {
+                activePgcResolutionSequence = nil
+            }
             errorMessage = Self.userFacingMessage(for: error)
             statusMessage = "Could not resolve Bilibili input."
             retryIntent = .reResolve
