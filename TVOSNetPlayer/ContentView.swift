@@ -78,6 +78,7 @@ struct ContentView: View {
         case cacheServerField
         case refreshButton
         case cacheLibraryOpen
+        case resumeActivePlayback(HomeTab)
         case animeTimetableOpen
         case movieIndexOpen
         case cacheSearchField
@@ -305,6 +306,8 @@ struct ContentView: View {
 
     private var nativeListOpeners: some View {
         VStack(alignment: .leading, spacing: 8) {
+            resumeActivePlaybackButton(in: .cache)
+
             Button {
                 presentFullscreen(.cacheLibrary)
             } label: {
@@ -427,6 +430,7 @@ struct ContentView: View {
                 }
 
                 Divider()
+                resumeActivePlaybackButton(in: .settings)
                 manualStreamControls
             }
             .padding(.horizontal, 72)
@@ -470,6 +474,40 @@ struct ContentView: View {
     private func pauseAndCheckpointPlayback() {
         model.player?.pause()
         model.checkpointPlayback()
+    }
+
+    private var canResumeActivePlayback: Bool {
+        guard let player = model.player,
+            model.loadedURL != nil,
+            player.currentItem != nil,
+            !model.isPlaybackPositionUnrestored
+        else {
+            return false
+        }
+        return model.playbackState != .finished
+    }
+
+    @ViewBuilder
+    private func resumeActivePlaybackButton(in tab: HomeTab) -> some View {
+        if canResumeActivePlayback {
+            Button(action: resumeActivePlayback) {
+                Label("Resume Playback", systemImage: "play.fill")
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .buttonStyle(.borderedProminent)
+            .focused($focusedControl, equals: .resumeActivePlayback(tab))
+            .accessibilityIdentifier("resume-active-playback")
+        }
+    }
+
+    private func resumeActivePlayback() {
+        guard canResumeActivePlayback, activeFullscreen == nil else { return }
+        if model.playbackState == .paused {
+            model.togglePlayback()
+        }
+        playbackReturnTab = selectedHomeTab
+        playbackReturnFocus = .resumeActivePlayback(selectedHomeTab)
+        activeFullscreen = .player
     }
 
     private func presentPendingPlaybackIfReady() {

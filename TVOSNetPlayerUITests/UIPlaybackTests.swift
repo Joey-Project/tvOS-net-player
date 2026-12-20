@@ -183,15 +183,58 @@ final class UIPlaybackTests: XCTestCase {
             "Fixture 055 did not enter playing state. \(accessibilityDescription(state)); "
                 + "timeline: \(accessibilityDescription(timeline))"
         )
-        XCTAssertNotNil(
-            waitForTimeline(timeout: 45) { $0 >= 2 },
-            "The server-backed MP4 timeline never advanced. \(accessibilityDescription(timeline)); "
-                + "state: \(accessibilityDescription(state))"
-        )
         let fullscreen = assertNativeFullscreenPlayer()
         XCTAssertTrue(isVisible(fullscreen), "Selecting a cache item must present the native fullscreen player.")
+        let retainedCheckpoint = try XCTUnwrap(
+            waitForTimeline(timeout: 45) { $0 >= 5 },
+            "Fixture 055 did not reach a useful retained-playback checkpoint. "
+                + accessibilityDescription(timeline)
+        )
         remote.press(.menu)
         assertReturnedToCacheTab(origin: fixture, fallback: cacheOpener)
+
+        let resumePlayback = app.buttons["resume-active-playback"]
+        XCTAssertTrue(
+            resumePlayback.waitForExistence(timeout: 5),
+            "Cache must expose Resume Playback while the dismissed player is retained."
+        )
+        XCTAssertTrue(resumePlayback.isEnabled, "Resume Playback must be enabled for a retained player.")
+        XCTAssertTrue(
+            moveFocusUsingRemote(until: resumePlayback, directions: [.up, .down, .left, .right], limitPerDirection: 20)
+                && resumePlayback.isHittable,
+            "Remote focus could not reach the retained-player Resume Playback button. "
+                + accessibilityDescription(resumePlayback)
+        )
+        remote.press(.select)
+
+        let resumedFullscreen = identifiedElement("player-fullscreen")
+        let resumedTimeline = fullscreenElement("playback-timeline")
+        let resumedState = fullscreenElement("playback-state")
+        XCTAssertTrue(
+            waitUntil(timeout: 10) {
+                isVisible(resumedFullscreen) && resumedTimeline.exists && resumedState.exists
+                    && resumedState.value as? String == "playing"
+            },
+            "Resume Playback did not reopen the retained native player. "
+                + accessibilityDescription(resumedFullscreen)
+        )
+        let firstResumedSample = try XCTUnwrap(
+            timelineSeconds(), "The retained player's first fullscreen timeline sample is missing."
+        )
+        XCTAssertGreaterThanOrEqual(
+            firstResumedSample,
+            retainedCheckpoint - 1.5,
+            "Resume Playback reset the timeline instead of reopening the retained player. "
+                + accessibilityDescription(resumedTimeline)
+        )
+        let resumedProgress = try XCTUnwrap(
+            waitForTimeline(timeout: 10) { $0 >= firstResumedSample + 1 },
+            "The retained player did not continue progressing after Resume Playback. "
+                + accessibilityDescription(resumedTimeline)
+        )
+        XCTAssertGreaterThan(resumedProgress, firstResumedSample)
+        remote.press(.menu)
+        assertReturnedToCacheTab(origin: resumePlayback, fallback: cacheOpener)
     }
 
     func testAutomaticTaskWatchRecoversWithoutResubmission() throws {
