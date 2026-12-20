@@ -22,6 +22,7 @@ mod hls_playback_context;
 mod hls_playback_progress;
 mod hls_range_cache;
 mod hls_readiness;
+mod lan_listeners;
 pub mod library;
 pub mod media;
 mod media_directory_control;
@@ -3613,6 +3614,9 @@ fn build_hls_upstream_client() -> reqwest::Client {
 pub async fn run(
     options: CacheServerOptions,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    if options.lan_listen_interface.is_some() {
+        options.validate()?;
+    }
     let state = AppState::new(options);
     run_with_state(state).await
 }
@@ -3620,6 +3624,9 @@ pub async fn run(
 pub async fn run_with_state(
     state: AppState,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    if state.options.lan_listen_interface.is_some() {
+        state.options.validate()?;
+    }
     state.ensure_hls_runtime_startup();
     let _ = state.ensure_pending_file_cleanup_worker();
     let grpc_addrs = state.options.grpc_listen_addrs()?;
@@ -3631,19 +3638,35 @@ pub async fn run_with_state(
     let mut grpc_servers = spawn_servers(grpc_listeners, grpc_state, run_grpc_listener);
     let mut media_servers = spawn_servers(media_listeners, media_state, run_media_listener);
 
-    let _bonjour_advertisement = match bonjour::BonjourAdvertisement::start(&state.options) {
-        Ok(advertisement) => advertisement,
-        Err(error) => {
-            eprintln!("warning: Bonjour advertisement is unavailable: {error}");
-            None
+    let _bonjour_advertisement = if state.options.lan_listen_interface.is_some() {
+        None
+    } else {
+        match bonjour::BonjourAdvertisement::start(&state.options) {
+            Ok(advertisement) => advertisement,
+            Err(error) => {
+                eprintln!("warning: Bonjour advertisement is unavailable: {error}");
+                None
+            }
         }
     };
     let _bilibili_worker_task = state.spawn_configured_bilibili_task_worker();
     let _hls_cache_quota_monitor = state.spawn_hls_cache_quota_monitor();
 
+    let lan_runtime = async {
+        if let Some(interface) = state.options.lan_listen_interface.clone() {
+            let grpc_port = state.options.grpc_listen_addr()?.port();
+            let media_port = state.options.media_listen_addr()?.port();
+            lan_listeners::run(interface, grpc_port, media_port, state.clone()).await
+        } else {
+            std::future::pending().await
+        }
+    };
+    tokio::pin!(lan_runtime);
+
     let result = tokio::select! {
         result = wait_for_server_result(&mut grpc_servers) => result,
         result = wait_for_server_result(&mut media_servers) => result,
+        result = &mut lan_runtime => result,
         _ = shutdown_signal() => Ok(()),
     };
     state.shutdown_hls_fill_worker().await;
@@ -3911,6 +3934,22 @@ mod tests {
         transcoding::HlsTranscodingPlan,
     };
 
+    #[tokio::test]
+    async fn opted_in_runtime_validates_programmatic_options_before_listening() {
+        let error = run(CacheServerOptions {
+            lan_listen_interface: Some("en0".to_owned()),
+            ..CacheServerOptions::default()
+        })
+        .await
+        .expect_err("invalid programmatic LAN options should be rejected");
+
+        assert!(
+            error
+                .to_string()
+                .contains("requires an explicit PublicMediaBaseUri")
+        );
+    }
+
     #[test]
     fn credential_maintenance_requires_opt_in_storage_and_a_runtime() {
         let maintenance = CredentialMaintenanceRuntime::default();
@@ -4110,15 +4149,16 @@ mod tests {
 
     #[tokio::test]
     async fn binds_ipv4_and_ipv6_wildcard_on_same_port() {
-        let port = match free_port() {
-            Ok(port) => port,
-            Err(error) if is_listener_unavailable(&error) => return,
-            Err(error) => panic!("free port probe should bind: {error}"),
-        };
         let ipv4_listener =
-            bind_tcp_listener(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port))
-                .await
-                .expect("IPv4 wildcard listener should bind");
+            match bind_tcp_listener(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)).await {
+                Ok(listener) => listener,
+                Err(error) if is_listener_unavailable(&error) => return,
+                Err(error) => panic!("IPv4 wildcard listener should bind: {error}"),
+            };
+        let port = ipv4_listener
+            .local_addr()
+            .expect("IPv4 listener should have an address")
+            .port();
 
         match bind_tcp_listener(SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port)).await {
             Ok(ipv6_listener) => {
