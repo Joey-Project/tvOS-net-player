@@ -54,36 +54,36 @@ use crate::{
         BilibiliResolutionCandidate as ProtoBilibiliResolutionCandidate, BilibiliResolutionPage,
         BilibiliResolutionSession, BilibiliResolveResult,
         BilibiliResolvedCandidate as ProtoBilibiliResolvedCandidate, BilibiliSubtitleAiPolicy,
-        BilibiliTaskResultItem, BilibiliTaskSelection, BilibiliVideoCodec, CacheRoot,
-        CancelTaskRequest, CheckHealthRequest, CloseHlsPlaybackContextRequest,
-        CloseHlsPlaybackContextResponse, CreateBilibiliPlaybackTaskRequest,
-        CreateBilibiliPlaybackTaskV2Request, CreateBilibiliTaskRequest,
-        CreateBilibiliTaskV2Request, DeleteLibraryItemRequest, DeleteLibraryItemResponse,
-        GetBilibiliCredentialStatusRequest, GetBilibiliLoginSessionRequest,
-        GetHlsCacheStatusRequest, GetHlsPlaybackReadinessRequest, GetHlsRenditionCatalogRequest,
-        GetLibraryItemRequest, GetPlaybackSourceRequest, GetResolverSettingsRequest,
-        GetServerInfoRequest, GetTaskRequest, HealthState, HealthStatus,
-        HlsCacheEvictionSummary as ProtoHlsCacheEvictionSummary, HlsCacheFillFailureKind,
-        HlsCacheFillState, HlsCacheFillStatus, HlsCacheStatus, HlsOriginSupplyEvidence,
-        HlsPlaybackActivityState as ProtoHlsPlaybackActivityState, HlsPlaybackCacheReason,
-        HlsPlaybackCacheState, HlsPlaybackContextTicket, HlsPlaybackProgressStatus,
-        HlsPlaybackReadiness, HlsRenditionCatalog, HlsWeakNetworkState, HlsWeakNetworkStatus,
-        LanTranscodingPlan, LanTranscodingPlanState,
+        BilibiliTaskResultItem, BilibiliTaskSelection, BilibiliVideoCodec, CancelTaskRequest,
+        CheckHealthRequest, CloseHlsPlaybackContextRequest, CloseHlsPlaybackContextResponse,
+        CreateBilibiliPlaybackTaskRequest, CreateBilibiliPlaybackTaskV2Request,
+        CreateBilibiliTaskRequest, CreateBilibiliTaskV2Request, DeleteLibraryItemRequest,
+        DeleteLibraryItemResponse, GetBilibiliCredentialStatusRequest,
+        GetBilibiliLoginSessionRequest, GetHlsCacheStatusRequest, GetHlsPlaybackReadinessRequest,
+        GetHlsRenditionCatalogRequest, GetLibraryItemRequest, GetMediaDirectorySettingsRequest,
+        GetPlaybackSourceRequest, GetResolverSettingsRequest, GetServerInfoRequest, GetTaskRequest,
+        HealthState, HealthStatus, HlsCacheEvictionSummary as ProtoHlsCacheEvictionSummary,
+        HlsCacheFillFailureKind, HlsCacheFillState, HlsCacheFillStatus, HlsCacheStatus,
+        HlsOriginSupplyEvidence, HlsPlaybackActivityState as ProtoHlsPlaybackActivityState,
+        HlsPlaybackCacheReason, HlsPlaybackCacheState, HlsPlaybackContextTicket,
+        HlsPlaybackProgressStatus, HlsPlaybackReadiness, HlsRenditionCatalog, HlsWeakNetworkState,
+        HlsWeakNetworkStatus, LanTranscodingPlan, LanTranscodingPlanState,
         LanTranscodingRuntimeState as ProtoLanTranscodingRuntimeState, LanTranscodingStatus,
         LibraryItem, LibrarySource, ListBilibiliCredentialProfilesRequest,
         ListBilibiliCredentialProfilesResponse, ListBilibiliResolutionCandidatesRequest,
         ListCacheRootsRequest, ListCacheRootsResponse, ListLibraryItemsRequest,
         ListLibraryItemsResponse, ListTaskResultsRequest, ListTaskResultsResponse,
-        OpenHlsPlaybackContextRequest, PageInfo,
+        MediaDirectorySettingsSnapshot, OpenHlsPlaybackContextRequest, PageInfo,
         PlaybackProgressIntent as ProtoPlaybackProgressIntent, PlaybackProtocol, PlaybackSource,
         ReportPlaybackProgressRequest, ReportPlaybackProgressResponse, RescanLibraryRequest,
         RescanLibraryResponse, ResolveBilibiliInputRequest, ResolverCustomEndpoint,
         ResolverEndpoint, ResolverSettingsSnapshot as ProtoResolverSettingsSnapshot,
         ServerCapability, ServerInfo, StartBilibiliLoginSessionRequest,
         StartBilibiliResolutionRequest, Task, TaskEvent, TaskKind, TaskState,
-        UpdateHlsPlaybackContextRequest, UpdateResolverSettingsRequest, WatchTasksRequest,
-        cache_service_server::CacheService, library_service_server::LibraryService,
-        server_service_server::ServerService, task_service_server::TaskService,
+        UpdateHlsPlaybackContextRequest, UpdateMediaDirectorySettingsRequest,
+        UpdateResolverSettingsRequest, WatchTasksRequest, cache_service_server::CacheService,
+        library_service_server::LibraryService, server_service_server::ServerService,
+        task_service_server::TaskService,
     },
     hls::{HlsPlaybackSession, HlsVariant, HlsVariantMetadata},
     hls_cache::{
@@ -105,7 +105,7 @@ use crate::{
         PlaybackProgressReport,
     },
     hls_readiness::{CacheWindowReason, CacheWindowState, PlaybackWindow},
-    library::ROOT_ID,
+    media_directory_control::is_lan_peer,
     playback_policy::PlaybackPolicy,
     resolver_catalog::{self, Region},
     resolver_settings::{
@@ -266,6 +266,12 @@ impl ServerService for ServerGrpcService {
         if self.state.options.lan_transcoding_enabled {
             info.capabilities
                 .push(ServerCapability::LanTranscoding.into());
+        }
+        if self.state.library.media_directory_control().is_some()
+            && is_lan_peer(request.remote_addr())
+        {
+            info.capabilities
+                .push(ServerCapability::MediaDirectorySettings.into());
         }
 
         Ok(Response::new(info))
@@ -959,10 +965,11 @@ impl LibraryService for LibraryGrpcService {
         request: Request<RescanLibraryRequest>,
     ) -> Result<Response<RescanLibraryResponse>, Status> {
         let request = request.into_inner();
+        let configured_root_ids = self.state.library.configured_cache_root_ids();
         if let Some(unknown_root_id) = request
             .cache_root_ids
             .iter()
-            .find(|root_id| *root_id != ROOT_ID)
+            .find(|root_id| !configured_root_ids.contains(root_id))
         {
             return Err(Status::not_found(format!(
                 "Cache root not found: {unknown_root_id}."
@@ -970,7 +977,11 @@ impl LibraryService for LibraryGrpcService {
         }
 
         Ok(Response::new(RescanLibraryResponse {
-            discovered_item_count: self.state.library.count_items().await,
+            discovered_item_count: self
+                .state
+                .library
+                .count_items_for_roots(request.cache_root_ids)
+                .await,
         }))
     }
 }
@@ -2617,8 +2628,34 @@ impl CacheService for CacheGrpcService {
         &self,
         _request: Request<ListCacheRootsRequest>,
     ) -> Result<Response<ListCacheRootsResponse>, Status> {
-        let root: CacheRoot = self.state.library.cache_root().await;
-        Ok(Response::new(ListCacheRootsResponse { roots: vec![root] }))
+        let roots = self.state.library.cache_roots().await;
+        Ok(Response::new(ListCacheRootsResponse { roots }))
+    }
+
+    async fn get_media_directory_settings(
+        &self,
+        request: Request<GetMediaDirectorySettingsRequest>,
+    ) -> Result<Response<MediaDirectorySettingsSnapshot>, Status> {
+        let control = self
+            .state
+            .library
+            .media_directory_control()
+            .ok_or_else(|| Status::unavailable("Media directory settings are not enabled."))?;
+        Ok(Response::new(control.get(request.remote_addr())?))
+    }
+
+    async fn update_media_directory_settings(
+        &self,
+        request: Request<UpdateMediaDirectorySettingsRequest>,
+    ) -> Result<Response<MediaDirectorySettingsSnapshot>, Status> {
+        let control = self
+            .state
+            .library
+            .media_directory_control()
+            .ok_or_else(|| Status::unavailable("Media directory settings are not enabled."))?;
+        let remote = request.remote_addr();
+        let snapshot = control.update(remote, request.into_inner()).await?;
+        Ok(Response::new(snapshot))
     }
 
     async fn get_hls_cache_status(
@@ -3067,6 +3104,11 @@ impl CacheService for CacheGrpcService {
         if !self.state.options.allow_library_item_delete {
             return Err(Status::permission_denied(
                 "Library item deletion is not enabled on this cache server.",
+            ));
+        }
+        if self.state.library.is_read_only_item_id(id) {
+            return Err(Status::permission_denied(
+                "Read-only library items cannot be deleted.",
             ));
         }
         if !local_library_item_delete_available(&self.state.options) {

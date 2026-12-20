@@ -38,6 +38,7 @@ public final class CacheLibraryViewModel: ObservableObject {
     @Published public private(set) var canDeleteLibraryItems = false
     @Published public private(set) var supportsResolverSettingsWrite = false
     @Published public private(set) var resolverSettingsEndpoint: CacheServerEndpoint?
+    @Published public private(set) var mediaDirectorySettingsEndpoint: CacheServerEndpoint?
 
     private let defaults: UserDefaults
     private let clientFactory: @Sendable (CacheServerEndpoint) -> any CacheControlClient
@@ -167,7 +168,7 @@ public final class CacheLibraryViewModel: ObservableObject {
     public func canDelete(_ item: CacheLibraryItem) -> Bool {
         loadedEndpoint != nil
             && canDeleteLibraryItems
-            && items.contains(where: { $0.id == item.id })
+            && items.contains(where: { $0.id == item.id && !$0.readOnly })
             && deletingItemIDs.isEmpty
             && !isLoading
             && !isLoadingMore
@@ -229,6 +230,7 @@ public final class CacheLibraryViewModel: ObservableObject {
             canDeleteLibraryItems = serverInfo.supportsLibraryItemDelete
             supportsResolverSettingsWrite = serverInfo.supportsResolverSettingsWrite
             resolverSettingsEndpoint = serverInfo.supportsResolverSettingsWrite ? endpoint : nil
+            mediaDirectorySettingsEndpoint = serverInfo.supportsMediaDirectorySettings ? endpoint : nil
             self.cacheRoots = cacheRoots
             hlsCacheStatus = nil
             items = libraryPage.items
@@ -252,6 +254,7 @@ public final class CacheLibraryViewModel: ObservableObject {
             loadedEndpoint = nil
             supportsResolverSettingsWrite = false
             resolverSettingsEndpoint = nil
+            mediaDirectorySettingsEndpoint = nil
             items = []
             cacheRoots = []
             hlsCacheStatus = nil
@@ -758,6 +761,7 @@ public final class CacheLibraryViewModel: ObservableObject {
         loadedEndpoint = nil
         supportsResolverSettingsWrite = false
         resolverSettingsEndpoint = nil
+        mediaDirectorySettingsEndpoint = nil
         loadMoreSequence += 1
         pendingPlaybackItemID = nil
         activePlaybackItemID = nil

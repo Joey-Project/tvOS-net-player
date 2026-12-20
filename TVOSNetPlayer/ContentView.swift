@@ -19,6 +19,8 @@ struct ContentView: View {
     @State private var areBilibiliResultsPresented = false
     @State private var isLoginQRPresented = false
     @State private var isResolverSettingsPresented = false
+    @State private var isMediaDirectorySettingsPresented = false
+    @State private var mediaDirectorySettingsSheetEndpoint: CacheServerEndpoint?
     @State private var isAutoDiscoveryConnecting = false
     @State private var failedAutoDiscoveryServerIDs: Set<String> = []
     @State private var needsSavedPlaybackRevalidation = false
@@ -168,6 +170,36 @@ struct ContentView: View {
                 ResolverSettingsSheet(endpoint: endpoint)
             }
         }
+        .sheet(
+            isPresented: $isMediaDirectorySettingsPresented,
+            onDismiss: refreshAfterMediaDirectorySettingsDismissal
+        ) {
+            if let endpoint = mediaDirectorySettingsSheetEndpoint {
+                MediaDirectorySettingsSheet(endpoint: endpoint) {
+                    _ = await cacheModel.refresh()
+                }
+            }
+        }
+    }
+
+    private func presentMediaDirectorySettings() {
+        guard let endpoint = cacheModel.mediaDirectorySettingsEndpoint else { return }
+        mediaDirectorySettingsSheetEndpoint = endpoint
+        isMediaDirectorySettingsPresented = true
+    }
+
+    private func refreshAfterMediaDirectorySettingsDismissal() {
+        guard let openedEndpoint = mediaDirectorySettingsSheetEndpoint else { return }
+        mediaDirectorySettingsSheetEndpoint = nil
+        guard
+            cacheModel.mediaDirectorySettingsEndpoint != openedEndpoint,
+            cacheModel.hasServerAddress
+        else {
+            return
+        }
+        Task {
+            await cacheModel.refresh()
+        }
     }
 
     private var cacheControls: some View {
@@ -222,6 +254,14 @@ struct ContentView: View {
                             isResolverSettingsPresented = true
                         } label: {
                             Label("Settings", systemImage: "gearshape")
+                        }
+                        .buttonStyle(.bordered)
+                        .accessibilityIdentifier("media-directory-settings")
+                    }
+
+                    if cacheModel.mediaDirectorySettingsEndpoint != nil {
+                        Button(action: presentMediaDirectorySettings) {
+                            Label("Media Folders", systemImage: "folder")
                         }
                         .buttonStyle(.bordered)
                     }

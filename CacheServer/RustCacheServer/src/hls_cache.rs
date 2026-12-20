@@ -3353,6 +3353,7 @@ impl HlsCacheStore {
                 created_time_for_path(&cached_video.path).unwrap_or(UNIX_EPOCH),
             )),
             updated_at: Some(timestamp_from_system_time(entry.updated_at)),
+            read_only: false,
         })
     }
 

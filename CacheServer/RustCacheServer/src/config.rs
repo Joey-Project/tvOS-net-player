@@ -14,6 +14,7 @@ use crate::{task_output::MAX_TASK_RESOURCE_BASE_URI_BYTES, task_registry::TaskRe
 
 const SECONDS_PER_DAY: u64 = 24 * 60 * 60;
 const DEFAULT_HLS_CACHE_MAX_BYTES: u64 = 50 * 1024 * 1024 * 1024;
+const MAX_LAN_MEDIA_BROWSE_ROOTS: usize = 16;
 const RESERVED_CACHE_NAMESPACE: &str = ".tvos-net-player";
 const MAX_BILIBILI_LOGIN_URI_BYTES: usize = 4 * 1024;
 const BILIBILI_LOGIN_VERIFICATION_SUFFIX_BYTES: usize = "/login/bilibili/".len() + 36 + 1 + 64;
@@ -23,6 +24,8 @@ pub struct CacheServerOptions {
     pub server_id: String,
     pub server_name: String,
     pub root_path: PathBuf,
+    pub read_only_media_dirs: Vec<PathBuf>,
+    pub lan_media_browse_roots: Vec<PathBuf>,
     pub grpc_listen_url: String,
     pub media_listen_url: String,
     pub public_media_base_uri: Option<String>,
@@ -85,6 +88,8 @@ impl Default for CacheServerOptions {
             server_id: "default".to_owned(),
             server_name: "TVOS Net Player Cache".to_owned(),
             root_path: app_base_path.join("cache"),
+            read_only_media_dirs: Vec::new(),
+            lan_media_browse_roots: Vec::new(),
             grpc_listen_url: "http://localhost:50051".to_owned(),
             media_listen_url: "http://localhost:38686".to_owned(),
             public_media_base_uri: None,
@@ -191,6 +196,8 @@ impl CacheServerOptions {
                 "LAN transcoding ffmpeg path must not be empty when LAN transcoding is enabled.",
             ));
         }
+        self.validate_read_only_media_dirs()?;
+        self.validate_lan_media_browse_roots()?;
         if self.bilibili_worker_enabled || self.bbdown_output_dir.is_some() {
             if self
                 .bbdown_output_dir
@@ -231,8 +238,119 @@ impl CacheServerOptions {
         Ok(())
     }
 
+    fn validate_read_only_media_dirs(&self) -> Result<(), ConfigError> {
+        if self.read_only_media_dirs.is_empty() {
+            return Ok(());
+        }
+
+        let protected_paths = self.protected_media_paths();
+
+        let mut normalized_dirs: Vec<PathBuf> = Vec::with_capacity(self.read_only_media_dirs.len());
+        for path in &self.read_only_media_dirs {
+            if !path.is_absolute() {
+                return Err(ConfigError::new(
+                    "read-only media directories must use absolute paths.",
+                ));
+            }
+            if path_contains_parent_component(path) {
+                return Err(ConfigError::new(
+                    "read-only media directories must not contain parent directory components.",
+                ));
+            }
+
+            let normalized_path = normalize_existing_path_prefix(path);
+            if protected_paths
+                .iter()
+                .any(|protected_path| paths_overlap(&normalized_path, protected_path))
+                || normalized_dirs
+                    .iter()
+                    .any(|existing_path| paths_overlap(&normalized_path, existing_path))
+            {
+                return Err(ConfigError::new(
+                    "read-only media directories must not overlap each other, Cache:RootPath, or server state/credential paths.",
+                ));
+            }
+            normalized_dirs.push(normalized_path);
+        }
+
+        Ok(())
+    }
+
+    fn validate_lan_media_browse_roots(&self) -> Result<(), ConfigError> {
+        if self.lan_media_browse_roots.len() > MAX_LAN_MEDIA_BROWSE_ROOTS {
+            return Err(ConfigError::new(format!(
+                "LAN media browse roots must not exceed {MAX_LAN_MEDIA_BROWSE_ROOTS} entries.",
+            )));
+        }
+        if self.lan_media_browse_roots.is_empty() {
+            return Ok(());
+        }
+
+        let protected_paths = self.protected_media_paths();
+        let mut normalized_roots: Vec<PathBuf> =
+            Vec::with_capacity(self.lan_media_browse_roots.len());
+        for path in &self.lan_media_browse_roots {
+            if !path.is_absolute() {
+                return Err(ConfigError::new(
+                    "LAN media browse roots must use absolute paths.",
+                ));
+            }
+            if path_contains_parent_component(path) {
+                return Err(ConfigError::new(
+                    "LAN media browse roots must not contain parent directory components.",
+                ));
+            }
+
+            let normalized_path = normalize_existing_path_prefix(path);
+            match fs::symlink_metadata(&normalized_path) {
+                Ok(metadata)
+                    if metadata.file_type().is_dir() && !metadata.file_type().is_symlink() => {}
+                Ok(_) => {
+                    return Err(ConfigError::new(
+                        "existing LAN media browse roots must be directories.",
+                    ));
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(ConfigError::new(format!(
+                        "failed to inspect LAN media browse root: {error}"
+                    )));
+                }
+            }
+            if protected_paths
+                .iter()
+                .any(|protected_path| paths_overlap(&normalized_path, protected_path))
+                || normalized_roots
+                    .iter()
+                    .any(|existing_path| paths_overlap(&normalized_path, existing_path))
+            {
+                return Err(ConfigError::new(
+                    "LAN media browse roots must not overlap each other, Cache:RootPath, or server state/credential paths.",
+                ));
+            }
+            normalized_roots.push(normalized_path);
+        }
+
+        Ok(())
+    }
+
+    fn protected_media_paths(&self) -> Vec<PathBuf> {
+        let mut paths = vec![
+            self.normalized_root_path(),
+            normalize_existing_path_prefix(&self.task_state_path),
+            normalize_existing_path_prefix(&self.bbdown_archive_path()),
+        ];
+        if let Some(path) = self.bbdown_credential_path.as_deref() {
+            paths.push(normalize_existing_path_prefix(path));
+        }
+        paths
+    }
+
     pub fn normalized_for_runtime(mut self) -> Self {
         self.root_path = self.normalized_root_path();
+        self.read_only_media_dirs = normalize_media_paths_for_runtime(self.read_only_media_dirs);
+        self.lan_media_browse_roots =
+            normalize_media_paths_for_runtime(self.lan_media_browse_roots);
         if let Some(value) = self.public_media_base_uri.as_deref()
             && let Ok(url) = Url::parse(value)
         {
@@ -344,6 +462,10 @@ impl CacheServerOptions {
             "Cache:ServerId" => self.server_id = value,
             "Cache:ServerName" => self.server_name = value,
             "Cache:RootPath" => self.root_path = PathBuf::from(value),
+            "Cache:ReadOnlyMediaDir" => self.read_only_media_dirs.push(PathBuf::from(value)),
+            "Cache:LanMediaBrowseRoot" => {
+                self.lan_media_browse_roots.push(PathBuf::from(value));
+            }
             "Cache:GrpcListenUrl" => self.grpc_listen_url = value,
             "Cache:MediaListenUrl" => self.media_listen_url = value,
             "Cache:PublicMediaBaseUri" => self.public_media_base_uri = Some(value),
@@ -846,6 +968,54 @@ fn normalize_existing_path_prefix(path: &Path) -> PathBuf {
     normalized
 }
 
+fn normalize_media_paths_for_runtime(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    paths
+        .into_iter()
+        .map(|path| {
+            if path.is_absolute() && !path_contains_parent_component(&path) {
+                normalize_existing_path_prefix(&path)
+            } else {
+                path
+            }
+        })
+        .collect()
+}
+
+pub(crate) fn paths_overlap(left: &Path, right: &Path) -> bool {
+    path_starts_with(left, right) || path_starts_with(right, left)
+}
+
+fn path_starts_with(path: &Path, prefix: &Path) -> bool {
+    if path.starts_with(prefix) {
+        return true;
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let mut path_components = path.components();
+        prefix.components().all(|prefix_component| {
+            path_components.next().is_some_and(|path_component| {
+                components_equal_case_insensitively(path_component, prefix_component)
+            })
+        })
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn components_equal_case_insensitively(left: Component<'_>, right: Component<'_>) -> bool {
+    match (left, right) {
+        (Component::Normal(left), Component::Normal(right)) => left
+            .as_encoded_bytes()
+            .eq_ignore_ascii_case(right.as_encoded_bytes()),
+        _ => left == right,
+    }
+}
+
 fn path_contains_parent_component(path: &Path) -> bool {
     path.components()
         .any(|component| matches!(component, Component::ParentDir))
@@ -985,6 +1155,361 @@ mod tests {
             "127.0.0.1:51000".parse::<SocketAddr>().unwrap(),
             options.grpc_listen_addr().unwrap()
         );
+    }
+
+    #[test]
+    fn read_only_media_dirs_are_repeatable_and_preserve_commas() {
+        let temp = tempfile::tempdir().unwrap();
+        let root_path = temp.path().join("cache");
+        let task_state_path = temp.path().join("state/tasks.json");
+        let first = temp.path().join("media-one");
+        let second = temp.path().join("media,two");
+        let options = CacheServerOptions::from_args([
+            "--Cache:RootPath".to_owned(),
+            root_path.display().to_string(),
+            "--Cache:TaskStatePath".to_owned(),
+            task_state_path.display().to_string(),
+            "--Cache:ReadOnlyMediaDir".to_owned(),
+            first.display().to_string(),
+            "--Cache:ReadOnlyMediaDir".to_owned(),
+            second.display().to_string(),
+        ])
+        .expect("separate media directory arguments should parse");
+
+        assert!(
+            CacheServerOptions::default()
+                .read_only_media_dirs
+                .is_empty()
+        );
+        assert!(
+            CacheServerOptions::default()
+                .lan_media_browse_roots
+                .is_empty()
+        );
+        assert_eq!(vec![first, second], options.read_only_media_dirs);
+    }
+
+    #[test]
+    fn lan_media_browse_roots_are_repeatable_and_keep_the_configured_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let first = temp.path().join("browse-one");
+        let second = temp.path().join("browse,two");
+        fs::create_dir_all(&first).unwrap();
+        fs::create_dir_all(&second).unwrap();
+        let options = CacheServerOptions::from_args([
+            "--Cache:RootPath".to_owned(),
+            temp.path().join("cache").display().to_string(),
+            "--Cache:TaskStatePath".to_owned(),
+            temp.path().join("state/tasks.json").display().to_string(),
+            "--Cache:LanMediaBrowseRoot".to_owned(),
+            first.display().to_string(),
+            "--Cache:LanMediaBrowseRoot".to_owned(),
+            second.display().to_string(),
+        ])
+        .expect("separate LAN media browse arguments should parse");
+
+        assert_eq!(vec![first, second], options.lan_media_browse_roots);
+    }
+
+    #[test]
+    fn read_only_media_dirs_require_absolute_paths_without_parent_components() {
+        let temp = tempfile::tempdir().unwrap();
+        for path in [
+            PathBuf::from("relative/media"),
+            temp.path().join("media/../other"),
+        ] {
+            let options = CacheServerOptions {
+                bilibili_worker_enabled: false,
+                read_only_media_dirs: vec![path],
+                ..CacheServerOptions::default()
+            };
+
+            assert!(options.validate().is_err());
+        }
+    }
+
+    #[test]
+    fn missing_read_only_media_dirs_keep_their_missing_suffix_after_normalization() {
+        let temp = tempfile::tempdir().unwrap();
+        let existing_parent = temp.path().join("existing");
+        fs::create_dir_all(&existing_parent).unwrap();
+        let missing_dir = existing_parent.join("not-created/library");
+        let options = CacheServerOptions {
+            bilibili_worker_enabled: false,
+            read_only_media_dirs: vec![missing_dir.clone()],
+            ..CacheServerOptions::default()
+        }
+        .normalized_for_runtime();
+
+        assert!(!missing_dir.exists());
+        assert_eq!(
+            vec![normalize_existing_path_prefix(&missing_dir)],
+            options.read_only_media_dirs
+        );
+    }
+
+    #[test]
+    fn rejects_overlapping_read_only_media_dirs() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("cache");
+        let media = temp.path().join("media");
+        let options = CacheServerOptions {
+            bilibili_worker_enabled: false,
+            root_path: root,
+            read_only_media_dirs: vec![media.clone(), media.join("nested")],
+            ..CacheServerOptions::default()
+        };
+
+        assert!(options.validate().is_err());
+    }
+
+    #[test]
+    fn lan_media_browse_roots_allow_missing_but_reject_non_directories() {
+        let temp = tempfile::tempdir().unwrap();
+        let file_path = temp.path().join("not-a-directory");
+        fs::write(&file_path, b"").unwrap();
+        let missing_path = temp.path().join("not-mounted/library");
+        let missing_options = CacheServerOptions {
+            bilibili_worker_enabled: false,
+            root_path: temp.path().join("cache"),
+            task_state_path: temp.path().join("state/tasks.json"),
+            lan_media_browse_roots: vec![missing_path.clone()],
+            ..CacheServerOptions::default()
+        };
+        missing_options
+            .validate()
+            .expect("a temporarily missing mount must not block startup");
+        assert!(!missing_path.exists());
+
+        let relative_options = CacheServerOptions {
+            bilibili_worker_enabled: false,
+            lan_media_browse_roots: vec![PathBuf::from("relative/browse")],
+            ..CacheServerOptions::default()
+        };
+        assert!(relative_options.validate().is_err());
+
+        let file_options = CacheServerOptions {
+            bilibili_worker_enabled: false,
+            lan_media_browse_roots: vec![file_path],
+            ..CacheServerOptions::default()
+        };
+        let error = file_options
+            .validate()
+            .expect_err("an existing file cannot be used as a browse root");
+        assert!(
+            error
+                .to_string()
+                .contains("existing LAN media browse roots must be directories")
+        );
+    }
+
+    #[test]
+    fn rejects_overlapping_lan_media_browse_roots_and_enforces_the_limit() {
+        let temp = tempfile::tempdir().unwrap();
+        let parent = temp.path().join("browse");
+        let child = parent.join("nested");
+        fs::create_dir_all(&child).unwrap();
+        for roots in [vec![parent.clone(), parent.clone()], vec![parent, child]] {
+            let overlapping = CacheServerOptions {
+                bilibili_worker_enabled: false,
+                lan_media_browse_roots: roots,
+                ..CacheServerOptions::default()
+            };
+            let error = overlapping
+                .validate()
+                .expect_err("duplicate or nested browse roots should be rejected");
+            assert!(error.to_string().contains("LAN media browse roots"));
+        }
+
+        let too_many = CacheServerOptions {
+            bilibili_worker_enabled: false,
+            lan_media_browse_roots: (0..=MAX_LAN_MEDIA_BROWSE_ROOTS)
+                .map(|index| temp.path().join(format!("root-{index}")))
+                .collect(),
+            ..CacheServerOptions::default()
+        };
+        let error = too_many
+            .validate()
+            .expect_err("browse root count should be bounded");
+        assert!(error.to_string().contains("must not exceed"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_lan_media_browse_aliases_of_nested_roots() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let real_root = temp.path().join("media");
+        fs::create_dir_all(real_root.join("nested")).unwrap();
+        let alias = temp.path().join("media-alias");
+        symlink(&real_root, &alias).unwrap();
+        let options = CacheServerOptions {
+            bilibili_worker_enabled: false,
+            lan_media_browse_roots: vec![real_root, alias.join("nested")],
+            ..CacheServerOptions::default()
+        };
+
+        assert!(options.validate().is_err());
+    }
+
+    #[test]
+    fn lan_media_browse_roots_may_cover_pinned_read_only_media_dirs() {
+        let temp = tempfile::tempdir().unwrap();
+        let browse_root = temp.path().join("media");
+        let pinned_root = browse_root.join("pinned");
+        fs::create_dir_all(&pinned_root).unwrap();
+        let options = CacheServerOptions {
+            bilibili_worker_enabled: false,
+            root_path: temp.path().join("cache"),
+            task_state_path: temp.path().join("state/tasks.json"),
+            lan_media_browse_roots: vec![browse_root],
+            read_only_media_dirs: vec![pinned_root],
+            ..CacheServerOptions::default()
+        };
+
+        options
+            .validate()
+            .expect("pinned media beneath an authorized browse base is not a conflict");
+    }
+
+    #[test]
+    fn rejects_lan_media_browse_roots_over_protected_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let cache = temp.path().join("cache");
+        let cache_child = cache.join("browse");
+        fs::create_dir_all(&cache_child).unwrap();
+        let state_dir = temp.path().join("state");
+        fs::create_dir_all(&state_dir).unwrap();
+        let credentials_dir = temp.path().join("credentials");
+        fs::create_dir_all(&credentials_dir).unwrap();
+        let credential_path = credentials_dir.join("credentials.json");
+        assert!(!credential_path.exists());
+        let cases = [
+            CacheServerOptions {
+                bilibili_worker_enabled: false,
+                root_path: cache.clone(),
+                lan_media_browse_roots: vec![cache_child],
+                ..CacheServerOptions::default()
+            },
+            CacheServerOptions {
+                bilibili_worker_enabled: false,
+                root_path: cache,
+                task_state_path: state_dir.join("tasks.json"),
+                lan_media_browse_roots: vec![state_dir],
+                ..CacheServerOptions::default()
+            },
+            CacheServerOptions {
+                bilibili_worker_enabled: false,
+                root_path: temp.path().join("cache"),
+                bbdown_credential_path: Some(credential_path),
+                lan_media_browse_roots: vec![credentials_dir],
+                ..CacheServerOptions::default()
+            },
+        ];
+
+        for options in cases {
+            let error = options
+                .validate()
+                .expect_err("browse roots must not expose writable or sensitive paths");
+            assert!(error.to_string().contains("LAN media browse roots"));
+        }
+    }
+
+    #[test]
+    fn rejects_writable_cache_overlap_in_both_directions() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().join("library");
+        for (root_path, read_only_media_dir) in [
+            (base.join("cache"), base.clone()),
+            (base.clone(), base.join("media")),
+        ] {
+            let options = CacheServerOptions {
+                bilibili_worker_enabled: false,
+                root_path,
+                read_only_media_dirs: vec![read_only_media_dir],
+                ..CacheServerOptions::default()
+            };
+
+            assert!(options.validate().is_err());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_writable_cache_overlap_through_canonical_aliases() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let real_cache = temp.path().join("cache");
+        fs::create_dir_all(&real_cache).unwrap();
+        let cache_alias = temp.path().join("cache-alias");
+        symlink(&real_cache, &cache_alias).unwrap();
+
+        for (root_path, read_only_media_dir) in [
+            (real_cache.join("nested-cache"), cache_alias.clone()),
+            (real_cache.clone(), cache_alias.join("nested-media")),
+        ] {
+            let options = CacheServerOptions {
+                bilibili_worker_enabled: false,
+                root_path,
+                read_only_media_dirs: vec![read_only_media_dir],
+                ..CacheServerOptions::default()
+            };
+
+            assert!(options.validate().is_err());
+        }
+    }
+
+    #[test]
+    fn rejects_read_only_media_dirs_over_server_state_and_credentials() {
+        let temp = tempfile::tempdir().unwrap();
+        let cache = temp.path().join("cache");
+        let task_state_dir = temp.path().join("task-state");
+        let archive_dir = temp.path().join("archive-state");
+        let credentials_dir = temp.path().join("credentials");
+        let credential_path = credentials_dir.join("credentials.json");
+        assert!(!credential_path.exists());
+
+        let cases = [
+            CacheServerOptions {
+                bilibili_worker_enabled: false,
+                root_path: cache.clone(),
+                task_state_path: task_state_dir.join("tasks.json"),
+                read_only_media_dirs: vec![task_state_dir],
+                ..CacheServerOptions::default()
+            },
+            CacheServerOptions {
+                bilibili_worker_enabled: false,
+                root_path: cache.clone(),
+                bbdown_archive_path: Some(archive_dir.join("bbdown-archive.json")),
+                read_only_media_dirs: vec![archive_dir],
+                ..CacheServerOptions::default()
+            },
+            CacheServerOptions {
+                bilibili_worker_enabled: false,
+                root_path: cache,
+                bbdown_credential_path: Some(credential_path),
+                read_only_media_dirs: vec![credentials_dir],
+                ..CacheServerOptions::default()
+            },
+        ];
+
+        for options in cases {
+            let error = options
+                .validate()
+                .expect_err("read-only media paths must not expose server state or credentials");
+            assert!(error.to_string().contains("read-only media directories"));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn read_only_media_overlap_check_ignores_ascii_case_on_macos() {
+        assert!(paths_overlap(
+            Path::new("/Volumes/Media/Movies"),
+            Path::new("/volumes/media")
+        ));
     }
 
     #[test]

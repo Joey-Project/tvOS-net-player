@@ -18,6 +18,10 @@ public protocol CacheControlClient: Sendable {
     func getServerInfo() async throws -> CacheServerSummary
     func getResolverSettings() async throws -> ResolverSettingsSnapshot
     func updateResolverSettings(_ request: UpdateResolverSettingsRequest) async throws -> ResolverSettingsSnapshot
+    func getMediaDirectorySettings() async throws -> MediaDirectorySettingsSnapshot
+    func updateMediaDirectorySettings(
+        _ request: UpdateMediaDirectorySettingsRequest
+    ) async throws -> MediaDirectorySettingsSnapshot
     func checkHealth() async throws -> CacheHealthStatus
     func getBilibiliCredentialStatus() async throws -> BilibiliCredentialStatus
     func listBilibiliCredentialProfiles() async throws -> BilibiliCredentialProfilesSummary
@@ -118,6 +122,10 @@ public struct CacheControlClientRevisionConflict: Error, Equatable, Sendable {
     public init() {}
 }
 
+public struct CacheControlClientBusy: Error, Equatable, Sendable {
+    public init() {}
+}
+
 public enum CacheControlClientInvalidRequest: Error, Equatable, Sendable {
     case bilibiliResolutionInputRequired
     case bilibiliResolutionSessionIDRequired
@@ -157,6 +165,11 @@ public struct CacheControlClientUnsupportedOperation: Error, Equatable, Sendable
         code: "hls_playback_context",
         message: "HLS playback contexts are not supported by this cache server."
     )
+
+    public static let mediaDirectorySettings = CacheControlClientUnsupportedOperation(
+        code: "media_directory_settings",
+        message: "Media directory settings are not supported by this cache server."
+    )
 }
 
 public struct CacheControlClientRequestValidationError: Error, Equatable, Sendable {
@@ -181,6 +194,16 @@ public extension CacheControlClient {
 
     func updateResolverSettings(_ request: UpdateResolverSettingsRequest) async throws -> ResolverSettingsSnapshot {
         throw CacheControlClientUnsupportedFeature.resolverSettings
+    }
+
+    func getMediaDirectorySettings() async throws -> MediaDirectorySettingsSnapshot {
+        throw CacheControlClientUnsupportedOperation.mediaDirectorySettings
+    }
+
+    func updateMediaDirectorySettings(
+        _ request: UpdateMediaDirectorySettingsRequest
+    ) async throws -> MediaDirectorySettingsSnapshot {
+        throw CacheControlClientUnsupportedOperation.mediaDirectorySettings
     }
 
     func checkHealth() async throws -> CacheHealthStatus {

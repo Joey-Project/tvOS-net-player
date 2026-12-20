@@ -44,6 +44,8 @@ service TaskService {
 
 service CacheService {
   rpc ListCacheRoots(ListCacheRootsRequest) returns (ListCacheRootsResponse);
+  rpc GetMediaDirectorySettings(GetMediaDirectorySettingsRequest) returns (MediaDirectorySettingsSnapshot);
+  rpc UpdateMediaDirectorySettings(UpdateMediaDirectorySettingsRequest) returns (MediaDirectorySettingsSnapshot);
   rpc GetHlsCacheStatus(GetHlsCacheStatusRequest) returns (HlsCacheStatus);
   // Returns bounded cache-readability and recent measured-origin evidence for
   // one exact registered HLS variant/window. This is a snapshot, not a lease
@@ -97,6 +99,20 @@ enum ServerCapability {
   SERVER_CAPABILITY_HLS_RENDITION_CATALOG = 20;
   SERVER_CAPABILITY_HLS_PLAYBACK_CONTEXT = 21;
   SERVER_CAPABILITY_HLS_PLAYBACK_READER_BINDING = 22;
+  SERVER_CAPABILITY_MEDIA_DIRECTORY_SETTINGS = 23;
+}
+
+message GetMediaDirectorySettingsRequest {}
+
+message MediaDirectorySettingsSnapshot {
+  uint64 revision = 1;
+  repeated string allowed_base_directories = 2;
+  repeated string directories = 3;
+}
+
+message UpdateMediaDirectorySettingsRequest {
+  uint64 expected_revision = 1;
+  repeated string directories = 2;
 }
 
 message GetResolverSettingsRequest {}
@@ -266,6 +282,7 @@ message LibraryItem {
   repeated MediaVariant variants = 7;
   google.protobuf.Timestamp created_at = 8;
   google.protobuf.Timestamp updated_at = 9;
+  bool read_only = 10;
 }
 
 enum LibrarySource {
