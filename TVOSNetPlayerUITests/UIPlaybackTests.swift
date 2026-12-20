@@ -81,6 +81,7 @@ final class UIPlaybackTests: XCTestCase {
         XCTAssertTrue(refresh.waitForExistence(timeout: 10))
         XCTAssertFalse(refresh.isEnabled, "Refresh should be disabled until an address is entered.")
         XCTAssertEqual(libraryItems.count, 0, "An isolated launch should not load any cache library items.")
+        verifyDisconnectedHomeTabTraversal(addressField: addressField)
 
         remote.press(.select)
         addressField.typeText(serverAddress)
@@ -116,7 +117,12 @@ final class UIPlaybackTests: XCTestCase {
             "The app did not load the first real catalog page. Status: \(accessibilityDescription(libraryStatus))"
         )
 
+        XCTAssertTrue(selectCacheTabFromSettings(), "The connected cache tab did not become selectable.")
+        let cacheRoot = identifiedElement("cache-tab-content")
+        XCTAssertTrue(isVisible(cacheRoot), "The connected Cache tab content is not visible.")
+        XCTAssertTrue(app.textFields["bilibili-source"].exists, "Bilibili work must remain accessible in Cache.")
         let cacheOpener = app.buttons["cache-library-open"]
+        XCTAssertTrue(cacheOpener.exists, "The library opener must remain accessible in Cache.")
         XCTAssertTrue(
             moveFocus(until: cacheOpener, direction: .down, limit: 40, deadline: firstCachePageDeadline)
         )
@@ -177,11 +183,58 @@ final class UIPlaybackTests: XCTestCase {
             "Fixture 055 did not enter playing state. \(accessibilityDescription(state)); "
                 + "timeline: \(accessibilityDescription(timeline))"
         )
-        XCTAssertNotNil(
-            waitForTimeline(timeout: 45) { $0 >= 2 },
-            "The server-backed MP4 timeline never advanced. \(accessibilityDescription(timeline)); "
-                + "state: \(accessibilityDescription(state))"
+        let fullscreen = assertNativeFullscreenPlayer()
+        XCTAssertTrue(isVisible(fullscreen), "Selecting a cache item must present the native fullscreen player.")
+        let retainedCheckpoint = try XCTUnwrap(
+            waitForTimeline(timeout: 45) { $0 >= 5 },
+            "Fixture 055 did not reach a useful retained-playback checkpoint. "
+                + accessibilityDescription(timeline)
         )
+        remote.press(.menu)
+        assertReturnedToCacheTab(origin: fixture, fallback: cacheOpener)
+
+        let resumePlayback = app.buttons["resume-active-playback"]
+        XCTAssertTrue(
+            resumePlayback.waitForExistence(timeout: 5),
+            "Cache must expose Resume Playback while the dismissed player is retained."
+        )
+        XCTAssertTrue(resumePlayback.isEnabled, "Resume Playback must be enabled for a retained player.")
+        XCTAssertTrue(
+            moveFocusUsingRemote(until: resumePlayback, directions: [.up, .down, .left, .right], limitPerDirection: 20)
+                && resumePlayback.isHittable,
+            "Remote focus could not reach the retained-player Resume Playback button. "
+                + accessibilityDescription(resumePlayback)
+        )
+        remote.press(.select)
+
+        let resumedFullscreen = identifiedElement("player-fullscreen")
+        let resumedTimeline = fullscreenElement("playback-timeline")
+        let resumedState = fullscreenElement("playback-state")
+        XCTAssertTrue(
+            waitUntil(timeout: 10) {
+                isVisible(resumedFullscreen) && resumedTimeline.exists && resumedState.exists
+                    && resumedState.value as? String == "playing"
+            },
+            "Resume Playback did not reopen the retained native player. "
+                + accessibilityDescription(resumedFullscreen)
+        )
+        let firstResumedSample = try XCTUnwrap(
+            timelineSeconds(), "The retained player's first fullscreen timeline sample is missing."
+        )
+        XCTAssertGreaterThanOrEqual(
+            firstResumedSample,
+            retainedCheckpoint - 1.5,
+            "Resume Playback reset the timeline instead of reopening the retained player. "
+                + accessibilityDescription(resumedTimeline)
+        )
+        let resumedProgress = try XCTUnwrap(
+            waitForTimeline(timeout: 10) { $0 >= firstResumedSample + 1 },
+            "The retained player did not continue progressing after Resume Playback. "
+                + accessibilityDescription(resumedTimeline)
+        )
+        XCTAssertGreaterThan(resumedProgress, firstResumedSample)
+        remote.press(.menu)
+        assertReturnedToCacheTab(origin: resumePlayback, fallback: cacheOpener)
     }
 
     func testAutomaticTaskWatchRecoversWithoutResubmission() throws {
@@ -225,16 +278,17 @@ final class UIPlaybackTests: XCTestCase {
         try prepareTaskWatchScenario(source: "BV1uW4y1s7zN")
         XCUIRemote.shared.press(.select)
 
-        let watchError = identifiedElement("bilibili.watch.error")
-        let reconnect = identifiedElement("bilibili.watch.retry")
-        let reconnecting = identifiedElement("bilibili.watch.status")
+        let rootWatchError = identifiedElement("bilibili.watch.error")
+        let rootReconnect = identifiedElement("bilibili.watch.retry")
+        let rootReconnecting = identifiedElement("bilibili.watch.status")
         XCTAssertTrue(
-            waitUntil(timeout: 100) { watchError.exists && reconnect.exists && !reconnecting.exists },
-            "Automatic task-watch retries did not stop with an error and manual reconnect control. "
+            waitUntil(timeout: 100) {
+                rootWatchError.exists && rootReconnect.exists && !rootReconnecting.exists
+            },
+            "Automatic task-watch retries did not stop with an error and the production reconnect control. "
                 + accessibilityDescription(identifiedElement("bilibili-task-status"))
         )
-        XCTAssertFalse(watchError.label.isEmpty, "The exhausted watch error must expose user-visible text.")
-        XCTAssertFalse(reconnecting.exists)
+        XCTAssertFalse(rootWatchError.label.isEmpty, "The exhausted watch error must expose user-visible text.")
 
         let resultReadyDeadline = Date().addingTimeInterval(20)
         let resultsList = openResultsList(deadline: resultReadyDeadline)
@@ -248,10 +302,27 @@ final class UIPlaybackTests: XCTestCase {
         XCTAssertTrue(play.isEnabled, "The fixture's task media must be playable while updates are unavailable.")
         XCUIRemote.shared.press(.select)
 
-        let timeline = identifiedElement("playback-timeline")
-        let playbackState = identifiedElement("playback-state")
-        XCTAssertTrue(timeline.waitForExistence(timeout: 20))
-        XCTAssertTrue(waitUntilTimelineState(playbackState, equals: "playing", timeout: 20))
+        let playerDeadline = Date().addingTimeInterval(20)
+        let fullscreen = assertNativeFullscreenPlayer(deadline: playerDeadline)
+        let timeline = fullscreenElement("playback-timeline")
+        let playbackState = fullscreenElement("playback-state")
+        XCTAssertTrue(isVisible(fullscreen), "Task playback must use the native fullscreen player.")
+        XCTAssertTrue(timeline.waitForExistence(timeout: max(0, playerDeadline.timeIntervalSinceNow)))
+        XCTAssertTrue(
+            waitUntilTimelineState(
+                playbackState, equals: "playing", timeout: max(0, playerDeadline.timeIntervalSinceNow))
+        )
+
+        let watchError = fullscreenElement("bilibili.watch.error")
+        let reconnecting = fullscreenElement("bilibili.watch.status")
+        let retryAvailable = fullscreenElement("bilibili.watch.retry-available")
+        XCTAssertTrue(
+            waitUntil(timeout: 15) { watchError.exists && retryAvailable.exists && !reconnecting.exists },
+            "Fullscreen did not preserve the exhausted watch state and expose its retry-available observation. "
+                + accessibilityDescription(fullscreenElement("bilibili-task-status"))
+        )
+        XCTAssertFalse(watchError.label.isEmpty, "The exhausted watch error must expose user-visible text.")
+
         let beforeOfflineProgress = try XCTUnwrap(waitForTimeline(timeout: 15) { $0 >= 2 })
         XCTAssertNotNil(
             waitForTimeline(timeout: 10) { $0 >= beforeOfflineProgress + 1.5 },
@@ -260,14 +331,25 @@ final class UIPlaybackTests: XCTestCase {
         )
         XCTAssertTrue(watchError.exists, "The watch error should remain visible until manual reconnection.")
 
-        let beforeReconnect = try XCTUnwrap(timelineSeconds())
+        let reconnect = fullscreen.buttons.matching(identifier: "bilibili.watch.retry.fullscreen").firstMatch
         XCTAssertTrue(
-            moveFocus(until: reconnect, direction: .down, limit: 80),
-            "Remote focus could not return to Reconnect Updates after leaving the native results list. "
+            waitUntil(timeout: 5) { reconnect.exists && reconnect.isEnabled && reconnect.isHittable },
+            "The fullscreen reconnect button was not exposed as an actionable control."
+        )
+        XCTAssertTrue(reconnect.isEnabled && reconnect.isHittable)
+        XCTAssertTrue(
+            moveFocusUsingRemote(until: reconnect, directions: [.down, .up, .left, .right], limitPerDirection: 8),
+            "Remote focus could not reach the native Reconnect Updates control without leaving fullscreen. "
                 + taskWatchFocusDescription(target: reconnect)
         )
+        XCTAssertTrue(
+            waitUntil(timeout: 5) {
+                reconnect.exists && reconnect.isEnabled && reconnect.isHittable && reconnect.hasFocus
+            }
+        )
+        let beforeReconnect = try XCTUnwrap(timelineSeconds())
         XCUIRemote.shared.press(.select)
-        let taskStatus = identifiedElement("bilibili-task-status")
+        let taskStatus = fullscreenElement("bilibili-task-status")
         let reconnectDeadline = Date().addingTimeInterval(60)
         XCTAssertTrue(
             waitUntil(timeout: max(0, reconnectDeadline.timeIntervalSinceNow)) {
@@ -275,6 +357,17 @@ final class UIPlaybackTests: XCTestCase {
             },
             "Manual reconnect did not finish observing the original task. " + accessibilityDescription(taskStatus)
         )
+        XCTAssertFalse(watchError.exists, "Successful manual reconnection must clear the stale watch warning.")
+        XCTAssertFalse(retryAvailable.exists, "Successful recovery must clear the retry-available model state.")
+        XCTAssertTrue(waitUntilTimelineState(playbackState, equals: "playing", timeout: 10))
+        XCTAssertNotNil(
+            waitForTimeline(timeout: 10) { $0 >= beforeReconnect + 1 },
+            "Playback did not remain progressing across manual task-watch reconnection. "
+                + accessibilityDescription(timeline)
+        )
+
+        XCUIRemote.shared.press(.menu)
+        assertReturnedToCacheTab(origin: play, fallback: app.buttons["bilibili-results-open"])
         let recoveredResults = openResultsList(deadline: reconnectDeadline)
         XCTAssertTrue(
             waitUntil(timeout: max(0, reconnectDeadline.timeIntervalSinceNow)) {
@@ -286,14 +379,6 @@ final class UIPlaybackTests: XCTestCase {
             }
         )
         closeResultsList(recoveredResults, deadline: reconnectDeadline)
-        XCTAssertFalse(watchError.exists, "Successful manual reconnection must clear the stale watch warning.")
-        XCTAssertFalse(identifiedElement("bilibili.watch.retry").exists)
-        XCTAssertTrue(waitUntilTimelineState(playbackState, equals: "playing", timeout: 10))
-        XCTAssertNotNil(
-            waitForTimeline(timeout: 10) { $0 >= beforeReconnect + 1 },
-            "Playback did not remain progressing across manual task-watch reconnection. "
-                + accessibilityDescription(timeline)
-        )
     }
 
     func testSilentTaskWatchReconcilesWithoutInterruptingPlayback() throws {
@@ -302,13 +387,15 @@ final class UIPlaybackTests: XCTestCase {
         XCUIRemote.shared.press(.select)
 
         let taskStatus = identifiedElement("bilibili-task-status")
-        let reconnecting = identifiedElement("bilibili.watch.status")
-        let watchError = identifiedElement("bilibili.watch.error")
-        let retry = identifiedElement("bilibili.watch.retry")
+        let rootReconnecting = identifiedElement("bilibili.watch.status")
+        let rootWatchError = identifiedElement("bilibili.watch.error")
+        let rootRetry = identifiedElement("bilibili.watch.retry")
         var observedFalseWatchState = false
         let initialReadyDeadline = Date().addingTimeInterval(20)
         let playable = waitUntil(timeout: max(0, initialReadyDeadline.timeIntervalSinceNow)) {
-            if status(reconnecting, contains: "Reconnecting task updates") || watchError.exists || retry.exists {
+            if status(rootReconnecting, contains: "Reconnecting task updates")
+                || rootWatchError.exists || rootRetry.exists
+            {
                 observedFalseWatchState = true
                 return true
             }
@@ -319,9 +406,9 @@ final class UIPlaybackTests: XCTestCase {
             playable && !observedFalseWatchState,
             "The silent task did not expose its initial playable output. " + accessibilityDescription(taskStatus)
         )
-        XCTAssertFalse(status(reconnecting, contains: "Reconnecting task updates"))
-        XCTAssertFalse(watchError.exists)
-        XCTAssertFalse(retry.exists)
+        XCTAssertFalse(status(rootReconnecting, contains: "Reconnecting task updates"))
+        XCTAssertFalse(rootWatchError.exists)
+        XCTAssertFalse(rootRetry.exists)
 
         let resultsList = openResultsList(deadline: initialReadyDeadline)
         let play = resultsList.buttons["bilibili-result-play-ui-e2e-silent-result"]
@@ -334,10 +421,40 @@ final class UIPlaybackTests: XCTestCase {
         XCTAssertTrue(play.isEnabled, "The silent task media must remain playable while its watch is open.")
         XCUIRemote.shared.press(.select)
 
-        let timeline = identifiedElement("playback-timeline")
-        let playbackState = identifiedElement("playback-state")
-        XCTAssertTrue(timeline.waitForExistence(timeout: 20))
-        XCTAssertTrue(waitUntilTimelineState(playbackState, equals: "playing", timeout: 20))
+        let playerDeadline = Date().addingTimeInterval(20)
+        let fullscreen = assertNativeFullscreenPlayer(deadline: playerDeadline)
+        let timeline = fullscreenElement("playback-timeline")
+        let playbackState = fullscreenElement("playback-state")
+        XCTAssertTrue(isVisible(fullscreen), "Task playback must use the native fullscreen player.")
+        XCTAssertTrue(timeline.waitForExistence(timeout: max(0, playerDeadline.timeIntervalSinceNow)))
+        XCTAssertTrue(
+            waitUntilTimelineState(
+                playbackState, equals: "playing", timeout: max(0, playerDeadline.timeIntervalSinceNow))
+        )
+        let fullscreenTaskStatus = fullscreenElement("bilibili-task-status")
+        let fullscreenTaskState = fullscreenElement("bilibili-fullscreen-task-state")
+        let reconnecting = fullscreenElement("bilibili.watch.status")
+        let watchError = fullscreenElement("bilibili.watch.error")
+        let retryAvailable = fullscreenElement("bilibili.watch.retry-available")
+        XCTAssertTrue(
+            fullscreenTaskStatus.exists,
+            "The fullscreen read-only overlay must expose the live task/watch model status."
+        )
+        XCTAssertFalse(
+            status(reconnecting, contains: "Reconnecting task updates")
+                || watchError.exists || retryAvailable.exists,
+            "A healthy silent watch must not expose reconnect or retry UI in fullscreen."
+        )
+        XCTAssertTrue(
+            status(fullscreenTaskStatus, contains: "Playing Silent task reconciliation fixture."),
+            "The fullscreen status did not preserve the playing task state. "
+                + accessibilityDescription(fullscreenTaskStatus)
+        )
+        XCTAssertTrue(
+            waitUntil(timeout: 10) { status(fullscreenTaskState, contains: "playable") },
+            "The silent task did not expose its actual playable model state. "
+                + accessibilityDescription(fullscreenTaskState)
+        )
         let duringSilence = try XCTUnwrap(
             waitForTimeline(timeout: 15) { $0 >= 2 },
             "Silent-task playback did not start. "
@@ -352,22 +469,33 @@ final class UIPlaybackTests: XCTestCase {
 
         let reconciliationDeadline = Date().addingTimeInterval(75)
         let reconciled = waitUntil(timeout: max(0, reconciliationDeadline.timeIntervalSinceNow)) {
-            if status(reconnecting, contains: "Reconnecting task updates") || watchError.exists || retry.exists {
+            if status(reconnecting, contains: "Reconnecting task updates")
+                || watchError.exists || retryAvailable.exists
+            {
                 observedFalseWatchState = true
                 return true
             }
-            return status(taskStatus, contains: "Playing Silent task reconciliation fixture.")
+            return status(fullscreenTaskState, contains: "succeeded")
         }
         XCTAssertFalse(observedFalseWatchState, "A healthy silent watch exposed reconnect or retry UI.")
         XCTAssertTrue(
             reconciled && !observedFalseWatchState,
             "The original silent task did not reconcile to cached output within 75 seconds. "
-                + accessibilityDescription(taskStatus)
+                + accessibilityDescription(fullscreenTaskState)
         )
         XCTAssertFalse(status(reconnecting, contains: "Reconnecting task updates"))
         XCTAssertFalse(watchError.exists)
-        XCTAssertFalse(retry.exists)
+        XCTAssertFalse(retryAvailable.exists)
         XCTAssertTrue(waitUntilTimelineState(playbackState, equals: "playing", timeout: 10))
+        let afterReconciliation = try XCTUnwrap(timelineSeconds(), accessibilityDescription(timeline))
+        XCTAssertNotNil(
+            waitForTimeline(timeout: 10) { $0 >= afterReconciliation + 1.5 },
+            "Playback did not continue across silent reconciliation while fullscreen. "
+                + accessibilityDescription(timeline)
+        )
+
+        XCUIRemote.shared.press(.menu)
+        assertReturnedToCacheTab(origin: play, fallback: app.buttons["bilibili-results-open"])
         let reconciledResults = openResultsList(deadline: reconciliationDeadline)
         XCTAssertTrue(
             waitUntil(timeout: max(0, reconciliationDeadline.timeIntervalSinceNow)) {
@@ -379,11 +507,6 @@ final class UIPlaybackTests: XCTestCase {
             }
         )
         closeResultsList(reconciledResults, deadline: reconciliationDeadline)
-        let afterReconciliation = try XCTUnwrap(timelineSeconds(), accessibilityDescription(timeline))
-        XCTAssertNotNil(
-            waitForTimeline(timeout: 10) { $0 >= afterReconciliation + 1.5 },
-            "Playback did not continue after silent task reconciliation. " + accessibilityDescription(timeline)
-        )
     }
 
     func testRelaunchRestoresTaskAndExplicitPlaybackPosition() throws {
@@ -434,32 +557,23 @@ final class UIPlaybackTests: XCTestCase {
         XCTAssertEqual(initialSelectedPlay.identifier, "bilibili-result-play-\(selectedResultID)")
         XCTAssertEqual(initialPlaybackState.value as? String, "empty")
         remote.press(.select)
-        let timeline = identifiedElement("playback-timeline")
-        let playbackState = identifiedElement("playback-state")
-        XCTAssertTrue(timeline.waitForExistence(timeout: 20))
-        XCTAssertTrue(waitUntilTimelineState(playbackState, equals: "playing", timeout: 20))
+        let playerDeadline = Date().addingTimeInterval(20)
+        let fullscreen = assertNativeFullscreenPlayer(deadline: playerDeadline)
+        let timeline = fullscreenElement("playback-timeline")
+        let playbackState = fullscreenElement("playback-state")
+        XCTAssertTrue(isVisible(fullscreen), "Task playback must use the native fullscreen player.")
+        XCTAssertTrue(timeline.waitForExistence(timeout: max(0, playerDeadline.timeIntervalSinceNow)))
+        XCTAssertTrue(
+            waitUntilTimelineState(
+                playbackState, equals: "playing", timeout: max(0, playerDeadline.timeIntervalSinceNow))
+        )
         XCTAssertNotNil(
             waitForTimeline(timeout: 20) { $0 >= 5 },
             "The exact selected task result did not reach a nonzero checkpoint. "
                 + accessibilityDescription(timeline)
         )
 
-        let pause = app.buttons["playback-toggle"]
-        let clearLandmark = app.buttons["bilibili-clear"]
-        XCTAssertTrue(
-            focusDown(until: clearLandmark, limit: 8),
-            "Remote focus could not reach the left-column Clear landmark. "
-                + taskWatchFocusDescription(target: clearLandmark)
-        )
-        XCTAssertTrue(
-            moveFocus(until: pause, direction: .right, limit: 8),
-            "Remote focus could not move right from Clear to Pause. " + taskWatchFocusDescription(target: pause)
-        )
-        XCTAssertTrue(
-            waitUntil(timeout: 5) { pause.exists && pause.hasFocus && pause.isHittable && pause.isEnabled },
-            "Pause did not become focused, hittable, and enabled. " + taskWatchFocusDescription(target: pause)
-        )
-        remote.press(.select)
+        remote.press(.playPause)
         let savedCheckpoint = try pausedCheckpointBaseline(state: playbackState, timeline: timeline)
         XCTAssertGreaterThan(savedCheckpoint, 0, "The inactive checkpoint must be nonzero.")
 
@@ -472,13 +586,34 @@ final class UIPlaybackTests: XCTestCase {
         app.launchArguments = ["--ui-testing", "--ui-testing-preserve-preferences"]
         app.launch()
 
-        let emptyPlayer = identifiedElement("player-empty-state")
-        XCTAssertTrue(emptyPlayer.waitForExistence(timeout: 25))
-        XCTAssertNotEqual(
-            playbackState.value as? String,
-            "playing",
+        let animeRoot = identifiedElement("anime-timetable-list")
+        let animeTab = homeTab(identifier: "home-tab-anime", label: "Anime Timetable")
+        let moviesTab = homeTab(identifier: "home-tab-movies", label: "Movies")
+        let cacheTab = homeTab(identifier: "home-tab-cache", label: "Cache")
+        XCTAssertTrue(animeRoot.waitForExistence(timeout: 25), "Relaunch should restore the Anime native list root.")
+        XCTAssertTrue(isVisible(animeRoot))
+        XCTAssertFalse(
+            waitUntil(timeout: 2) { identifiedElement("player-fullscreen").exists },
+            "Relaunch must not mount or autoplay the native player before explicit Continue."
+        )
+        let relaunchedFullscreen = identifiedElement("player-fullscreen")
+        XCTAssertFalse(
+            relaunchedFullscreen.exists, "Relaunch must not mount the native player before explicit Continue.")
+        if relaunchedFullscreen.exists { return }
+        XCTAssertFalse(
+            playbackState.exists && playbackState.value as? String == "playing",
             "Playback started automatically before explicit Continue."
         )
+        XCTAssertTrue(focusHomeTabFromContent(animeTab))
+        XCUIRemote.shared.press(.right)
+        XCTAssertTrue(waitUntil(timeout: 5) { moviesTab.hasFocus })
+        XCUIRemote.shared.press(.select)
+        XCTAssertTrue(isVisible(identifiedElement("movie-index-list")))
+        XCTAssertTrue(focusHomeTabFromContent(moviesTab))
+        XCUIRemote.shared.press(.right)
+        XCTAssertTrue(waitUntil(timeout: 5) { cacheTab.hasFocus })
+        XCUIRemote.shared.press(.select)
+        XCTAssertTrue(waitUntil(timeout: 10) { isVisible(identifiedElement("cache-tab-content")) })
         let restoredResultsDeadline = Date().addingTimeInterval(75)
         guard
             waitUntil(
@@ -491,8 +626,6 @@ final class UIPlaybackTests: XCTestCase {
             return
         }
 
-        let addressField = app.textFields["cache-server-address"]
-        XCTAssertTrue(moveFocus(until: addressField, direction: .up, limit: 40, deadline: restoredResultsDeadline))
         let resultsOpener = app.buttons["bilibili-results-open"]
         XCTAssertTrue(
             moveFocus(until: resultsOpener, direction: .down, limit: 80, deadline: restoredResultsDeadline),
@@ -558,14 +691,6 @@ final class UIPlaybackTests: XCTestCase {
             "Closing the native results list must restore focus to its opener."
         )
 
-        guard moveFocus(until: addressField, direction: .up, limit: 50, deadline: restoredResultsDeadline) else {
-            XCTFail(
-                "Remote focus could not recover the cache-server address landmark before restoring the result view. "
-                    + taskWatchFocusDescription(target: addressField)
-            )
-            return
-        }
-
         let continueButton = app.buttons["bilibili-resumption-continue"]
         let retryRestoreButton = app.buttons["bilibili-resumption-retry"]
         let forgetButton = app.buttons["bilibili-resumption-forget"]
@@ -599,13 +724,12 @@ final class UIPlaybackTests: XCTestCase {
             return
         }
         RunLoop.current.run(until: Date().addingTimeInterval(2.2))
-        XCTAssertTrue(emptyPlayer.exists, "Relaunch loaded a player before explicit Continue.")
-        XCTAssertNotEqual(playbackState.value as? String, "playing")
-
-        XCTAssertTrue(
-            moveFocus(until: addressField, direction: .up, limit: 50),
-            "Remote focus could not return to the server address. " + taskWatchFocusDescription(target: addressField)
+        XCTAssertFalse(identifiedElement("player-fullscreen").exists, "Relaunch mounted a player before Continue.")
+        XCTAssertFalse(
+            playbackState.exists && playbackState.value as? String == "playing",
+            "Playback started while focus moved across the resumption controls."
         )
+
         guard
             focusContinueFromResumptionRow(
                 continueButton: continueButton,
@@ -623,8 +747,14 @@ final class UIPlaybackTests: XCTestCase {
         remote.press(.select)
 
         XCTAssertTrue(
+            waitUntil(timeout: 20) { isVisible(identifiedElement("player-fullscreen")) },
+            "Explicit Continue did not present the native fullscreen player."
+        )
+        XCTAssertTrue(
             waitUntil(timeout: 30) {
-                playbackState.value as? String == "playing"
+                fullscreenElement("playback-resume-observation").exists
+                    && playbackState.exists
+                    && playbackState.value as? String == "playing"
                     && playbackResumePositionObservationMatches(
                         checkpoint: savedCheckpoint,
                         resultID: selectedResultID
@@ -633,7 +763,7 @@ final class UIPlaybackTests: XCTestCase {
             "Explicit Continue did not start playback at the observed saved position for the exact result near "
                 + "\(savedCheckpoint). State: \(accessibilityDescription(playbackState)); timeline: "
                 + "\(accessibilityDescription(timeline)); observation: "
-                + accessibilityDescription(identifiedElement("playback-resume-observation"))
+                + accessibilityDescription(fullscreenElement("playback-resume-observation"))
         )
         let resumeObservation = try XCTUnwrap(playbackResumeObservationValues())
         XCTAssertEqual(resumeObservation["source"], "validated-resume-seek")
@@ -651,6 +781,157 @@ final class UIPlaybackTests: XCTestCase {
         )
     }
 
+    private func verifyDisconnectedHomeTabTraversal(addressField: XCUIElement) {
+        let remote = XCUIRemote.shared
+        let anime = homeTab(identifier: "home-tab-anime", label: "Anime Timetable")
+        let movies = homeTab(identifier: "home-tab-movies", label: "Movies")
+        let cache = homeTab(identifier: "home-tab-cache", label: "Cache")
+        let settings = homeTab(identifier: "home-tab-settings", label: "Settings")
+        XCTAssertTrue(anime.exists && movies.exists && cache.exists && settings.exists)
+        XCTAssertTrue(isVisible(identifiedElement("settings-tab-content")))
+        XCTAssertTrue(addressField.hasFocus, "The disconnected fixture must begin in Settings with address focus.")
+        XCTAssertTrue(
+            moveFocus(until: settings, direction: .up, limit: 30),
+            "Remote focus could not reach the native Settings tab from its server field."
+        )
+
+        for expected in [cache, movies, anime] {
+            remote.press(.left)
+            XCTAssertTrue(waitUntil(timeout: 3) { expected.hasFocus }, "Remote left did not focus the expected tab.")
+        }
+        remote.press(.select)
+        assertDisconnectedPgcRoot(
+            tab: anime, rootIdentifier: "anime-timetable-list", label: "Anime Timetable")
+
+        XCTAssertTrue(focusHomeTabFromContent(anime))
+        remote.press(.right)
+        XCTAssertTrue(waitUntil(timeout: 3) { movies.hasFocus })
+        remote.press(.select)
+        assertDisconnectedPgcRoot(tab: movies, rootIdentifier: "movie-index-list", label: "Movies")
+
+        XCTAssertTrue(focusHomeTabFromContent(movies))
+        remote.press(.right)
+        XCTAssertTrue(waitUntil(timeout: 3) { cache.hasFocus })
+        remote.press(.select)
+        XCTAssertTrue(isVisible(identifiedElement("cache-tab-content")))
+        XCTAssertTrue(app.textFields["bilibili-source"].exists)
+        XCTAssertTrue(app.buttons["cache-library-open"].exists)
+
+        XCTAssertTrue(focusHomeTabFromContent(cache))
+        remote.press(.right)
+        XCTAssertTrue(waitUntil(timeout: 3) { settings.hasFocus })
+        remote.press(.select)
+        XCTAssertTrue(isVisible(identifiedElement("settings-tab-content")))
+        XCTAssertTrue(
+            moveFocus(until: addressField, direction: .down, limit: 30),
+            "Returning to Settings did not restore actionable server-field focus."
+        )
+    }
+
+    private func assertDisconnectedPgcRoot(tab: XCUIElement, rootIdentifier: String, label: String) {
+        let root = identifiedElement(rootIdentifier)
+        let unavailable = root.descendants(matching: .staticText).matching(
+            NSPredicate(
+                format: "label CONTAINS[c] %@ OR label CONTAINS[c] %@ OR label CONTAINS[c] %@ OR label CONTAINS[c] %@",
+                "connect to a cache server",
+                "disconnected",
+                "not connected",
+                "unsupported"
+            )
+        ).firstMatch
+        XCTAssertTrue(
+            waitUntil(timeout: 10) { isVisible(root) && isVisible(unavailable) },
+            "The selected \(label) root did not show its disconnected/unsupported content state. "
+                + accessibilityDescription(root) + "; state: \(accessibilityDescription(unavailable))"
+        )
+        XCTAssertTrue(tab.exists, "The selected \(label) tab control is missing.")
+    }
+
+    private func homeTab(identifier: String, label: String) -> XCUIElement {
+        let identified = identifiedElement(identifier)
+        if identified.exists { return identified }
+        let visibleLabel = app.buttons[label]
+        if visibleLabel.exists { return visibleLabel }
+        return app.descendants(matching: .any)
+            .matching(NSPredicate(format: "label == %@", label)).firstMatch
+    }
+
+    private func focusHomeTabFromContent(_ tab: XCUIElement) -> Bool {
+        tab.exists && tab.hasFocus || moveFocus(until: tab, direction: .up, limit: 30)
+    }
+
+    private func selectCacheTabFromSettings() -> Bool {
+        let settings = homeTab(identifier: "home-tab-settings", label: "Settings")
+        let cache = homeTab(identifier: "home-tab-cache", label: "Cache")
+        guard settings.exists && cache.exists else { return false }
+        guard focusHomeTabFromContent(settings) else { return false }
+        XCUIRemote.shared.press(.left)
+        guard waitUntil(timeout: 5, condition: { cache.hasFocus }) else { return false }
+        XCUIRemote.shared.press(.select)
+        return waitUntil(timeout: 10) { isVisible(identifiedElement("cache-tab-content")) }
+    }
+
+    private func assertReturnedToCacheTab(origin: XCUIElement, fallback: XCUIElement) {
+        let cacheRoot = identifiedElement("cache-tab-content")
+        XCTAssertTrue(
+            waitUntil(timeout: 10) {
+                !identifiedElement("player-fullscreen").exists && isVisible(cacheRoot)
+            },
+            "Menu must dismiss fullscreen and return to the same Cache browsing tab."
+        )
+        let originFocused =
+            origin.exists && origin.isEnabled
+            && moveFocusUsingRemote(until: origin, directions: [.down, .up, .left, .right], limitPerDirection: 20)
+            && origin.isHittable
+        if !originFocused {
+            XCTAssertTrue(
+                fallback.exists && fallback.isEnabled
+                    && moveFocusUsingRemote(
+                        until: fallback, directions: [.down, .up, .left, .right], limitPerDirection: 20
+                    ) && fallback.isHittable,
+                "Neither the original item nor its Cache opener regained actionable focus. "
+                    + taskWatchFocusDescription(target: fallback)
+            )
+        }
+    }
+
+    private func isVisible(_ element: XCUIElement) -> Bool {
+        guard element.exists else { return false }
+        if element.isHittable { return true }
+        let frame = element.frame
+        return frame.width > 0 && frame.height > 0 && frame.intersects(app.frame)
+    }
+
+    private func fullscreenElement(_ identifier: String) -> XCUIElement {
+        identifiedElement("player-fullscreen").descendants(matching: .any)
+            .matching(identifier: identifier).firstMatch
+    }
+
+    private func assertNativeFullscreenPlayer(deadline: Date? = nil) -> XCUIElement {
+        let fullscreen = identifiedElement("player-fullscreen")
+        if let deadline {
+            XCTAssertTrue(
+                waitUntil(timeout: max(0, deadline.timeIntervalSinceNow)) {
+                    isVisible(fullscreen)
+                        && fullscreenElement("playback-timeline").exists
+                        && fullscreenElement("playback-state").value as? String == "playing"
+                },
+                "Playback did not hand off to the visible native fullscreen player with a playing timeline. "
+                    + accessibilityDescription(fullscreen)
+            )
+        }
+        XCTAssertTrue(isVisible(fullscreen), "Playback must use the native fullscreen player.")
+        XCTAssertTrue(
+            fullscreenElement("playback-timeline").exists && fullscreenElement("playback-state").exists,
+            "Playback observations must be exposed while the fullscreen player is active."
+        )
+        XCTAssertFalse(identifiedElement("playback-toggle").exists, "The old inline playback control must be absent.")
+        XCTAssertFalse(
+            identifiedElement("player-empty-state").exists, "The fullscreen player must not show an inline placeholder."
+        )
+        return fullscreen
+    }
+
     private func prepareTaskWatchScenario(source: String) throws {
         let remote = XCUIRemote.shared
         let addressField = app.textFields["cache-server-address"]
@@ -664,6 +945,7 @@ final class UIPlaybackTests: XCTestCase {
             remote.press(.menu)
         }
         XCTAssertTrue(waitUntil(timeout: 10) { !app.keyboards.firstMatch.exists })
+        XCTAssertTrue(selectCacheTabFromSettings(), "The Bilibili controls must be reachable in the Cache tab.")
 
         let sourceField = app.textFields["bilibili-source"]
         XCTAssertTrue(sourceField.waitForExistence(timeout: 15))
@@ -722,6 +1004,7 @@ final class UIPlaybackTests: XCTestCase {
             "The production Connect flow did not persist the fixture endpoint. "
                 + accessibilityDescription(libraryStatus)
         )
+        XCTAssertTrue(selectCacheTabFromSettings(), "The Bilibili controls must be reachable in the Cache tab.")
 
         let sourceField = app.textFields["bilibili-source"]
         XCTAssertTrue(
@@ -888,20 +1171,20 @@ final class UIPlaybackTests: XCTestCase {
     }
 
     private func openResultsList(deadline: Date? = nil) -> XCUIElement {
-        let address = app.textFields["cache-server-address"]
+        let list = identifiedElement("bilibili-results-list")
+        if list.exists { return list }
+        let cacheRoot = identifiedElement("cache-tab-content")
         let opener = app.buttons["bilibili-results-open"]
+        let sourceField = app.textFields["bilibili-source"]
+        let submit = app.buttons["bilibili-submit"]
+        let direction: XCUIRemote.Button = sourceField.hasFocus || submit.hasFocus ? .up : .down
+        XCTAssertTrue(isVisible(cacheRoot), "Task results can only open from the Cache tab.")
         XCTAssertTrue(
-            moveFocus(until: address, direction: .up, limit: 50, deadline: deadline),
-            "Remote focus could not recover the cache-server address before opening task results. "
-                + taskWatchFocusDescription(target: address)
-        )
-        XCTAssertTrue(
-            moveFocus(until: opener, direction: .down, limit: 100, deadline: deadline),
+            moveFocus(until: opener, direction: direction, limit: 100, deadline: deadline),
             "Remote focus could not reach the explicit task-results opener. "
                 + taskWatchFocusDescription(target: opener)
         )
         XCUIRemote.shared.press(.select)
-        let list = identifiedElement("bilibili-results-list")
         let close = app.buttons["bilibili-results-close"]
         let openTimeout = min(10, max(0, deadline?.timeIntervalSinceNow ?? 10))
         XCTAssertTrue(
@@ -976,8 +1259,24 @@ final class UIPlaybackTests: XCTestCase {
         return (deadline.map { Date() < $0 } ?? true) && isFocused
     }
 
+    private func moveFocusUsingRemote(
+        until element: XCUIElement,
+        directions: [XCUIRemote.Button],
+        limitPerDirection: Int,
+        deadline: Date? = nil
+    ) -> Bool {
+        for direction in directions {
+            if deadline.map({ Date() >= $0 }) ?? false { return false }
+            if element.exists && element.hasFocus { return true }
+            if moveFocus(until: element, direction: direction, limit: limitPerDirection, deadline: deadline) {
+                return true
+            }
+        }
+        return element.exists && element.hasFocus && (deadline.map { Date() < $0 } ?? true)
+    }
+
     private func playbackTimeline() -> (current: Double, duration: Double)? {
-        let value = identifiedElement("playback-timeline").value
+        let value = fullscreenElement("playback-timeline").value
         guard
             let string = value as? String,
             let separator = string.firstIndex(of: "/"),
@@ -992,7 +1291,7 @@ final class UIPlaybackTests: XCTestCase {
     }
 
     private func playbackResumeObservationValues() -> [String: String]? {
-        let value = identifiedElement("playback-resume-observation").value as? String
+        let value = fullscreenElement("playback-resume-observation").value as? String
         guard let value, let data = value.data(using: .utf8) else { return nil }
         return (try? JSONSerialization.jsonObject(with: data)) as? [String: String]
     }
@@ -1028,7 +1327,7 @@ final class UIPlaybackTests: XCTestCase {
         equals expectedValue: String,
         timeout: TimeInterval
     ) -> Bool {
-        waitUntil(timeout: timeout) { element.value as? String == expectedValue }
+        waitUntil(timeout: timeout) { element.exists && element.value as? String == expectedValue }
     }
 
     private func waitUntil(timeout: TimeInterval, condition: () -> Bool) -> Bool {

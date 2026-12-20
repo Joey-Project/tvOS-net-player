@@ -1,5 +1,6 @@
 import SwiftUI
 import AVKit
+import UIKit
 import Foundation
 import CoreImage
 import CoreImage.CIFilterBuiltins
@@ -15,18 +16,17 @@ struct ContentView: View {
     @StateObject private var pgcBrowseModel = BilibiliPgcBrowseViewModel()
     @Environment(\.scenePhase) private var scenePhase
     @State private var pendingDeleteItem: CacheLibraryItem?
-    @State private var isCacheLibraryPresented = false
-    @State private var areBilibiliCandidatesPresented = false
-    @State private var areBilibiliResultsPresented = false
-    @State private var presentedPgcBrowseList: PgcBrowseList?
+    @State private var selectedHomeTab: HomeTab
+    @State private var activeFullscreen: FullscreenRoute?
+    @State private var lastFullscreenRoute: FullscreenRoute?
     @State private var pgcBrowsePresentationID = UUID()
     @State private var pgcResolutionTask: Task<Void, Never>?
     @State private var pgcResolutionPresentationID: UUID?
     @State private var pgcResolutionEndpoint: CacheServerEndpoint?
     @State private var failedPgcSeason: BilibiliPgcTitle?
     @State private var pgcSeasonResolutionError: String?
-    @State private var shouldPresentCandidatesAfterPgcDismissal = false
-    @State private var pgcBrowseReturnFocus: FocusedControl = .animeTimetableOpen
+    @State private var candidateReturnFocus: FocusedControl = .bilibiliCandidatesOpen
+    @State private var candidateFlowEndpoint: CacheServerEndpoint?
     @State private var isLoginQRPresented = false
     @State private var isResolverSettingsPresented = false
     @State private var isMediaDirectorySettingsPresented = false
@@ -34,13 +34,55 @@ struct ContentView: View {
     @State private var isAutoDiscoveryConnecting = false
     @State private var failedAutoDiscoveryServerIDs: Set<String> = []
     @State private var needsSavedPlaybackRevalidation = false
+    @State private var hasAttemptedInitialConfiguredRefresh = false
+    @State private var isPlaybackPresentationPending = false
+    @State private var playbackReturnTab: HomeTab = .cache
+    @State private var playbackReturnFocus: FocusedControl = .cacheLibraryOpen
+    @State private var retainedFullscreenPosition: RetainedFullscreenPosition?
+    @State private var fullscreenResumeAttempt: FullscreenResumeAttempt?
+    @State private var fullscreenResumeFailure: String?
     @FocusState private var focusedControl: FocusedControl?
     private let autoDiscoveryRetryDelay: Duration = .seconds(30)
+    private let fullscreenResumePositionTolerance: TimeInterval = 0.35
+
+    init(
+        model: PlayerViewModel,
+        cacheModel: CacheLibraryViewModel,
+        discoveryModel: CacheServerDiscoveryViewModel,
+        bilibiliModel: BilibiliTaskViewModel,
+        bilibiliLoginModel: BilibiliLoginViewModel
+    ) {
+        self.model = model
+        self.cacheModel = cacheModel
+        self.discoveryModel = discoveryModel
+        self.bilibiliModel = bilibiliModel
+        self.bilibiliLoginModel = bilibiliLoginModel
+        _selectedHomeTab = State(initialValue: cacheModel.hasServerAddress ? .anime : .settings)
+    }
+
+    private enum HomeTab: String, CaseIterable, Hashable, Identifiable {
+        case anime
+        case movies
+        case cache
+        case settings
+
+        var id: String { rawValue }
+    }
+
+    private enum FullscreenRoute: String, Identifiable {
+        case cacheLibrary
+        case bilibiliCandidates
+        case bilibiliResults
+        case player
+
+        var id: String { rawValue }
+    }
 
     private enum FocusedControl: Hashable {
         case cacheServerField
         case refreshButton
         case cacheLibraryOpen
+        case resumeActivePlayback(HomeTab)
         case animeTimetableOpen
         case movieIndexOpen
         case cacheSearchField
@@ -64,6 +106,18 @@ struct ContentView: View {
         case playbackToggleButton
         case playbackSkipBackwardButton
         case playbackSkipForwardButton
+        case retryFullscreenResume
+    }
+
+    private struct RetainedFullscreenPosition {
+        let player: AVPlayer
+        let item: AVPlayerItem
+        let seconds: TimeInterval
+    }
+
+    private struct FullscreenResumeAttempt: Identifiable {
+        let id = UUID()
+        let checkpoint: RetainedFullscreenPosition
     }
 
     private enum PgcBrowseList: String, Identifiable, Equatable {
@@ -74,32 +128,24 @@ struct ContentView: View {
     }
 
     var body: some View {
-        ZStack {
-            Color.black.ignoresSafeArea()
+        TabView(selection: $selectedHomeTab) {
+            animeTimetableListScreen
+                .tabItem { Label("Anime Timetable", systemImage: "calendar").accessibilityIdentifier("home-tab-anime") }
+                .tag(HomeTab.anime)
 
-            VStack(alignment: .leading, spacing: 28) {
-                VStack(alignment: .leading, spacing: 10) {
-                    Text("TVOS Net Player")
-                        .font(.largeTitle.weight(.semibold))
-                    Text("\(model.statusMessage) \(cacheModel.statusMessage) \(bilibiliModel.statusMessage)")
-                        .foregroundStyle(.secondary)
-                        .accessibilityIdentifier("app-status")
-                }
+            movieIndexListScreen
+                .tabItem { Label("Movies", systemImage: "film.stack").accessibilityIdentifier("home-tab-movies") }
+                .tag(HomeTab.movies)
 
-                HStack(alignment: .top, spacing: 34) {
-                    cacheControls
-                        .frame(width: 500)
+            cacheTabContent
+                .tabItem { Label("Cache", systemImage: "externaldrive").accessibilityIdentifier("home-tab-cache") }
+                .tag(HomeTab.cache)
 
-                    VStack(alignment: .leading, spacing: 22) {
-                        manualStreamControls
-                        playbackArea
-                    }
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
-            .padding(.horizontal, 72)
-            .padding(.vertical, 58)
+            settingsTabContent
+                .tabItem { Label("Settings", systemImage: "gearshape").accessibilityIdentifier("home-tab-settings") }
+                .tag(HomeTab.settings)
         }
+        .preferredColorScheme(.dark)
         .task(id: cacheModel.serverAddressText) {
             await bilibiliModel.restoreSavedTask(serverAddressText: cacheModel.serverAddressText)
         }
@@ -111,10 +157,15 @@ struct ContentView: View {
                     await bilibiliLoginModel.activate(serverAddressText: cacheModel.serverAddressText)
                 }
             }
-            focusedControl =
-                cacheModel.serverAddressText.isEmpty
-                ? .cacheServerField
-                : (model.streamURLText.isEmpty ? .refreshButton : .playButton)
+            focusedControl = cacheModel.hasServerAddress ? nil : .cacheServerField
+            if !isUITesting, cacheModel.hasServerAddress, !hasAttemptedInitialConfiguredRefresh {
+                hasAttemptedInitialConfiguredRefresh = true
+                let address = cacheModel.serverAddressText
+                Task {
+                    guard cacheModel.serverAddressText == address else { return }
+                    _ = await cacheModel.refresh()
+                }
+            }
             if !isUITesting {
                 Task {
                     await autoConnectDiscoveredServerIfNeeded()
@@ -132,10 +183,13 @@ struct ContentView: View {
             }
         }
         .onChange(of: cacheModel.bilibiliPgcBrowseEndpoint) { _, endpoint in
-            closePgcBrowseList()
+            invalidatePgcResolution()
             pgcBrowseModel.useSupportedEndpoint(endpoint)
-            if endpoint == nil {
-                shouldPresentCandidatesAfterPgcDismissal = false
+            if candidateFlowEndpoint != nil, candidateFlowEndpoint != endpoint {
+                candidateFlowEndpoint = nil
+                if activeFullscreen == .bilibiliCandidates {
+                    dismissFullscreen(.bilibiliCandidates)
+                }
             }
         }
         .onChange(of: bilibiliLoginModel.verificationQRPayload) { _, payload in
@@ -153,6 +207,29 @@ struct ContentView: View {
                 await refreshPlaybackProgressStatus()
             }
         }
+        .onChange(of: model.loadedURL) { _, _ in
+            presentPendingPlaybackIfReady()
+        }
+        .onChange(of: model.isPlaybackPositionUnrestored) { _, _ in
+            presentPendingPlaybackIfReady()
+        }
+        .onChange(of: activeFullscreen) { _, route in
+            if let route {
+                lastFullscreenRoute = route
+            }
+        }
+        .onChange(of: selectedHomeTab) { oldTab, newTab in
+            if oldTab == .anime, newTab != .anime, pgcResolutionTask != nil {
+                invalidatePgcResolution()
+            } else if oldTab == .movies, newTab != .movies, pgcResolutionTask != nil {
+                invalidatePgcResolution()
+            }
+            if newTab == .settings, !cacheModel.hasServerAddress {
+                focusedControl = .cacheServerField
+            } else {
+                focusedControl = nil
+            }
+        }
         .onChange(of: scenePhase) { previousPhase, phase in
             if phase == .inactive || phase == .background {
                 model.checkpointPlayback()
@@ -168,36 +245,20 @@ struct ContentView: View {
                 }
             }
         }
-        .fullScreenCover(
-            isPresented: $isCacheLibraryPresented,
-            onDismiss: {
-                focusedControl = .cacheLibraryOpen
-            }
-        ) {
-            cacheLibraryListScreen
-        }
-        .fullScreenCover(
-            isPresented: $areBilibiliCandidatesPresented,
-            onDismiss: {
-                focusedControl = .bilibiliCandidatesOpen
-            }
-        ) {
-            bilibiliCandidatesListScreen
-        }
-        .fullScreenCover(
-            isPresented: $areBilibiliResultsPresented,
-            onDismiss: {
-                focusedControl = .bilibiliResultsOpen
-            }
-        ) {
-            bilibiliResultsListScreen
-        }
-        .fullScreenCover(item: $presentedPgcBrowseList, onDismiss: handlePgcBrowseDismissal) { list in
-            switch list {
-            case .animeTimetable:
-                animeTimetableListScreen
-            case .movieIndex:
-                movieIndexListScreen
+        .fullScreenCover(item: $activeFullscreen, onDismiss: handleFullscreenDismissal) { route in
+            switch route {
+            case .cacheLibrary:
+                cacheLibraryListScreen
+            case .bilibiliCandidates:
+                bilibiliCandidatesListScreen
+            case .bilibiliResults:
+                bilibiliResultsListScreen
+            case .player:
+                if let player = model.player {
+                    nativePlayerScreen(player)
+                } else {
+                    Color.black.ignoresSafeArea()
+                }
             }
         }
         .sheet(isPresented: $isLoginQRPresented) {
@@ -240,11 +301,70 @@ struct ContentView: View {
         }
     }
 
-    private var cacheControls: some View {
+    private var cacheTabContent: some View {
+        ScrollView(.vertical) {
+            VStack(alignment: .leading, spacing: 24) {
+                Text("Cache")
+                    .font(.title2.weight(.semibold))
+                Text(cacheModel.statusMessage)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .accessibilityIdentifier("cache-tab-status")
+                nativeListOpeners
+                Divider()
+                bilibiliControls
+            }
+            .padding(.horizontal, 72)
+            .padding(.vertical, 42)
+        }
+        .accessibilityIdentifier("cache-tab-content")
+    }
+
+    private var nativeListOpeners: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            resumeActivePlaybackButton(in: .cache)
+
+            Button {
+                presentFullscreen(.cacheLibrary)
+            } label: {
+                Label("Cache Library (\(cacheModel.items.count))", systemImage: "externaldrive")
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .buttonStyle(.bordered)
+            .focused($focusedControl, equals: .cacheLibraryOpen)
+            .accessibilityIdentifier("cache-library-open")
+
+            Button {
+                candidateFlowEndpoint = nil
+                candidateReturnFocus = .bilibiliCandidatesOpen
+                presentFullscreen(.bilibiliCandidates)
+            } label: {
+                Label("Resolved Candidates (\(bilibiliModel.resolvedCandidates.count))", systemImage: "list.bullet")
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .buttonStyle(.bordered)
+            .focused($focusedControl, equals: .bilibiliCandidatesOpen)
+            .accessibilityIdentifier("bilibili-candidates-open")
+
+            Button {
+                presentFullscreen(.bilibiliResults)
+            } label: {
+                Label("Task Results (\(bilibiliModel.taskResults.count))", systemImage: "rectangle.stack")
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .buttonStyle(.bordered)
+            .focused($focusedControl, equals: .bilibiliResultsOpen)
+            .accessibilityIdentifier("bilibili-results-open")
+        }
+    }
+
+    private var settingsTabContent: some View {
         ScrollView(.vertical) {
             VStack(alignment: .leading, spacing: 20) {
-                Text(cacheModel.serverName)
+                Text("Settings")
                     .font(.title2.weight(.semibold))
+                Text(cacheModel.serverName)
+                    .font(.headline)
                 Text(cacheModel.statusMessage)
                     .font(.callout)
                     .foregroundStyle(.secondary)
@@ -258,11 +378,7 @@ struct ContentView: View {
                     .keyboardType(.URL)
                     .submitLabel(.go)
                     .accessibilityIdentifier("cache-server-address")
-                    .onSubmit {
-                        Task {
-                            await cacheModel.refresh()
-                        }
-                    }
+                    .onSubmit { Task { await cacheModel.refresh() } }
                     .focused($focusedControl, equals: .cacheServerField)
 
                     if let errorMessage = cacheModel.errorMessage {
@@ -274,9 +390,7 @@ struct ContentView: View {
 
                 HStack(spacing: 14) {
                     Button {
-                        Task {
-                            await cacheModel.refresh()
-                        }
+                        Task { await cacheModel.refresh() }
                     } label: {
                         Label(cacheModel.isLoading ? "Loading" : "Refresh", systemImage: "arrow.clockwise")
                     }
@@ -291,7 +405,7 @@ struct ContentView: View {
                         Button {
                             isResolverSettingsPresented = true
                         } label: {
-                            Label("Settings", systemImage: "gearshape")
+                            Label("Resolver", systemImage: "gearshape")
                         }
                         .buttonStyle(.bordered)
                         .accessibilityIdentifier("media-directory-settings")
@@ -305,10 +419,7 @@ struct ContentView: View {
                     }
                 }
 
-                nativeListOpeners
-
                 discoveryControls
-
                 bilibiliLoginControls
 
                 if !cacheModel.cacheRoots.isEmpty {
@@ -335,101 +446,245 @@ struct ContentView: View {
                 }
 
                 Divider()
-                bilibiliControls
+                resumeActivePlaybackButton(in: .settings)
+                manualStreamControls
             }
-            .padding(.vertical, 4)
+            .padding(.horizontal, 72)
+            .padding(.vertical, 42)
         }
-        .accessibilityIdentifier("cache-controls-scroll")
+        .accessibilityIdentifier("settings-tab-content")
     }
 
-    private var nativeListOpeners: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Button {
-                isCacheLibraryPresented = true
-            } label: {
-                Label("Cache Library (\(cacheModel.items.count))", systemImage: "externaldrive")
+    private func presentFullscreen(_ route: FullscreenRoute) {
+        guard activeFullscreen == nil else { return }
+        activeFullscreen = route
+    }
+
+    private func dismissFullscreen(_ route: FullscreenRoute) {
+        guard activeFullscreen == route else { return }
+        if route == .player {
+            captureFullscreenPosition(from: model.player)
+        }
+        activeFullscreen = nil
+    }
+
+    private func handleFullscreenDismissal() {
+        let route = lastFullscreenRoute
+        lastFullscreenRoute = nil
+        switch route {
+        case .cacheLibrary:
+            focusedControl = .cacheLibraryOpen
+        case .bilibiliCandidates:
+            focusedControl = candidateReturnFocus
+            candidateFlowEndpoint = nil
+        case .bilibiliResults:
+            focusedControl = .bilibiliResultsOpen
+        case .player:
+            pauseAndCheckpointPlayback()
+            fullscreenResumeAttempt = nil
+            fullscreenResumeFailure = nil
+            isPlaybackPresentationPending = false
+            selectedHomeTab = playbackReturnTab
+            focusedControl = playbackReturnFocus
+        case nil:
+            break
+        }
+        presentPendingPlaybackIfReady()
+    }
+
+    private func pauseAndCheckpointPlayback() {
+        model.player?.pause()
+        model.checkpointPlayback()
+    }
+
+    private var canResumeActivePlayback: Bool {
+        guard let player = model.player,
+            model.loadedURL != nil,
+            player.currentItem != nil,
+            !model.isPlaybackPositionUnrestored
+        else {
+            return false
+        }
+        return model.playbackState != .finished
+    }
+
+    @ViewBuilder
+    private func resumeActivePlaybackButton(in tab: HomeTab) -> some View {
+        if canResumeActivePlayback {
+            Button(action: resumeActivePlayback) {
+                Label("Resume Playback", systemImage: "play.fill")
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .buttonStyle(.bordered)
-            .focused($focusedControl, equals: .cacheLibraryOpen)
-            .accessibilityIdentifier("cache-library-open")
-
-            if cacheModel.bilibiliPgcBrowseEndpoint != nil {
-                Button {
-                    presentPgcBrowseList(.animeTimetable)
-                } label: {
-                    Label("Anime Timetable", systemImage: "calendar")
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .buttonStyle(.bordered)
-                .focused($focusedControl, equals: .animeTimetableOpen)
-                .accessibilityIdentifier("bilibili-pgc-anime-open")
-
-                Button {
-                    presentPgcBrowseList(.movieIndex)
-                } label: {
-                    Label("Movie Index", systemImage: "film.stack")
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .buttonStyle(.bordered)
-                .focused($focusedControl, equals: .movieIndexOpen)
-                .accessibilityIdentifier("bilibili-pgc-movie-open")
-            }
-
-            Button {
-                areBilibiliCandidatesPresented = true
-            } label: {
-                Label("Resolved Candidates (\(bilibiliModel.resolvedCandidates.count))", systemImage: "list.bullet")
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .buttonStyle(.bordered)
-            .focused($focusedControl, equals: .bilibiliCandidatesOpen)
-            .accessibilityIdentifier("bilibili-candidates-open")
-
-            Button {
-                areBilibiliResultsPresented = true
-            } label: {
-                Label("Task Results (\(bilibiliModel.taskResults.count))", systemImage: "rectangle.stack")
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .buttonStyle(.bordered)
-            .focused($focusedControl, equals: .bilibiliResultsOpen)
-            .accessibilityIdentifier("bilibili-results-open")
+            .buttonStyle(.borderedProminent)
+            .focused($focusedControl, equals: .resumeActivePlayback(tab))
+            .accessibilityIdentifier("resume-active-playback")
         }
     }
 
-    private func presentPgcBrowseList(_ list: PgcBrowseList) {
-        guard let endpoint = cacheModel.bilibiliPgcBrowseEndpoint else { return }
-        invalidatePgcResolution()
-        pgcBrowsePresentationID = UUID()
-        pgcBrowseModel.useSupportedEndpoint(endpoint)
-        pgcBrowseReturnFocus = list == .animeTimetable ? .animeTimetableOpen : .movieIndexOpen
-        focusedControl = pgcBrowseReturnFocus
-        presentedPgcBrowseList = list
+    private func resumeActivePlayback() {
+        guard canResumeActivePlayback, activeFullscreen == nil else { return }
+        if let checkpoint = retainedFullscreenPosition,
+            model.player === checkpoint.player,
+            checkpoint.player.currentItem === checkpoint.item
+        {
+            checkpoint.player.pause()
+            fullscreenResumeFailure = nil
+            fullscreenResumeAttempt = FullscreenResumeAttempt(checkpoint: checkpoint)
+        } else {
+            retainedFullscreenPosition = nil
+            fullscreenResumeAttempt = nil
+            fullscreenResumeFailure = nil
+            if model.playbackState == .paused {
+                model.togglePlayback()
+            }
+        }
+        playbackReturnTab = selectedHomeTab
+        playbackReturnFocus = .resumeActivePlayback(selectedHomeTab)
+        activeFullscreen = .player
     }
 
-    private func presentCandidatesAfterPgcDismissal() {
-        guard shouldPresentCandidatesAfterPgcDismissal else {
-            focusedControl = pgcBrowseReturnFocus
+    private func captureFullscreenPosition(from player: AVPlayer?) {
+        guard let player, model.player === player, let item = player.currentItem else { return }
+        player.pause()
+        guard model.player === player, player.currentItem === item else { return }
+        if retainedFullscreenPosition?.player === player,
+            retainedFullscreenPosition?.item === item
+        {
             return
         }
-        shouldPresentCandidatesAfterPgcDismissal = false
-        areBilibiliCandidatesPresented = true
+        let seconds = player.currentTime().seconds
+        guard seconds.isFinite, seconds >= 0 else { return }
+        retainedFullscreenPosition = RetainedFullscreenPosition(
+            player: player,
+            item: item,
+            seconds: seconds
+        )
     }
 
-    private func handlePgcBrowseDismissal() {
-        invalidatePgcResolution()
-        presentCandidatesAfterPgcDismissal()
+    private func restoreFullscreenPosition(_ attempt: FullscreenResumeAttempt) async {
+        let checkpoint = attempt.checkpoint
+        guard isCurrentFullscreenResumeAttempt(attempt),
+            model.player === checkpoint.player,
+            checkpoint.player.currentItem === checkpoint.item
+        else {
+            failFullscreenResume(attempt, message: "The active media changed before its position could be restored.")
+            return
+        }
+
+        let player = checkpoint.player
+        let item = checkpoint.item
+        player.pause()
+        let currentSeconds = player.currentTime().seconds
+        if currentSeconds.isFinite,
+            abs(currentSeconds - checkpoint.seconds) <= fullscreenResumePositionTolerance
+        {
+            completeFullscreenResume(attempt)
+            return
+        }
+
+        guard item.status == .readyToPlay,
+            item.seekableTimeRanges.contains(where: { value in
+                let range = value.timeRangeValue
+                let start = range.start.seconds
+                let end = CMTimeRangeGetEnd(range).seconds
+                return start.isFinite && end.isFinite && checkpoint.seconds >= start && checkpoint.seconds <= end
+            })
+        else {
+            failFullscreenResume(attempt, message: "This item cannot seek to the saved position.")
+            return
+        }
+
+        let target = CMTime(seconds: checkpoint.seconds, preferredTimescale: 600)
+        let finished = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+            player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { finished in
+                continuation.resume(returning: finished)
+            }
+        }
+
+        guard !Task.isCancelled,
+            isCurrentFullscreenResumeAttempt(attempt),
+            model.player === player,
+            player.currentItem === item
+        else {
+            return
+        }
+        let restoredSeconds = player.currentTime().seconds
+        guard finished,
+            restoredSeconds.isFinite,
+            abs(restoredSeconds - checkpoint.seconds) <= fullscreenResumePositionTolerance
+        else {
+            failFullscreenResume(attempt, message: "The saved-position seek did not reach the retained position.")
+            return
+        }
+
+        completeFullscreenResume(attempt)
+    }
+
+    private func completeFullscreenResume(_ attempt: FullscreenResumeAttempt) {
+        guard isCurrentFullscreenResumeAttempt(attempt),
+            model.player === attempt.checkpoint.player,
+            attempt.checkpoint.player.currentItem === attempt.checkpoint.item
+        else {
+            return
+        }
+        retainedFullscreenPosition = nil
+        fullscreenResumeAttempt = nil
+        fullscreenResumeFailure = nil
+        model.togglePlayback()
+    }
+
+    private func isCurrentFullscreenResumeAttempt(_ attempt: FullscreenResumeAttempt) -> Bool {
+        activeFullscreen == .player && fullscreenResumeAttempt?.id == attempt.id
+    }
+
+    private func failFullscreenResume(_ attempt: FullscreenResumeAttempt, message: String) {
+        guard isCurrentFullscreenResumeAttempt(attempt) else { return }
+        let checkpoint = attempt.checkpoint
+        if model.player === checkpoint.player, checkpoint.player.currentItem === checkpoint.item {
+            checkpoint.player.pause()
+        }
+        fullscreenResumeFailure = message
+        focusedControl = .retryFullscreenResume
+    }
+
+    private func retryFullscreenResume() {
+        guard let attempt = fullscreenResumeAttempt else { return }
+        fullscreenResumeFailure = nil
+        fullscreenResumeAttempt = FullscreenResumeAttempt(checkpoint: attempt.checkpoint)
+    }
+
+    private func presentPendingPlaybackIfReady() {
+        guard isPlaybackPresentationPending,
+            model.player != nil,
+            !model.isPlaybackPositionUnrestored,
+            activeFullscreen == nil
+        else {
+            return
+        }
+        isPlaybackPresentationPending = false
+        activeFullscreen = .player
     }
 
     private func selectPgcTitle(_ title: BilibiliPgcTitle) {
-        guard let endpoint = cacheModel.bilibiliPgcBrowseEndpoint,
-            presentedPgcBrowseList != nil
-        else { return }
+        guard let endpoint = cacheModel.bilibiliPgcBrowseEndpoint else { return }
+        let list: PgcBrowseList
+        let returnFocus: FocusedControl
+        switch selectedHomeTab {
+        case .anime:
+            list = .animeTimetable
+            returnFocus = .pgcAnimeSeason(title.seasonID)
+        case .movies:
+            list = .movieIndex
+            returnFocus = .pgcMovieSeason(title.seasonID)
+        case .cache, .settings:
+            return
+        }
         invalidatePgcResolution()
+        pgcBrowsePresentationID = UUID()
         let presentationID = pgcBrowsePresentationID
         pgcResolutionPresentationID = presentationID
         pgcResolutionEndpoint = endpoint
+        candidateReturnFocus = returnFocus
         pgcResolutionTask = Task {
             let prepared = await bilibiliModel.resolvePgcSeason(
                 seasonID: title.seasonID,
@@ -440,15 +695,15 @@ struct ContentView: View {
                 pgcBrowsePresentationID == presentationID,
                 pgcResolutionEndpoint == endpoint,
                 cacheModel.bilibiliPgcBrowseEndpoint == endpoint,
-                presentedPgcBrowseList != nil
+                selectedHomeTab == (list == .animeTimetable ? .anime : .movies)
             else { return }
             guard prepared else {
                 failedPgcSeason = title
                 pgcSeasonResolutionError = bilibiliModel.errorMessage ?? "Could not resolve this season."
                 return
             }
-            shouldPresentCandidatesAfterPgcDismissal = true
-            closePgcBrowseList()
+            candidateFlowEndpoint = endpoint
+            presentFullscreen(.bilibiliCandidates)
         }
     }
 
@@ -460,11 +715,6 @@ struct ContentView: View {
         pgcResolutionEndpoint = nil
         failedPgcSeason = nil
         pgcSeasonResolutionError = nil
-    }
-
-    private func closePgcBrowseList() {
-        invalidatePgcResolution()
-        presentedPgcBrowseList = nil
     }
 
     private func nativeListHeader(title: String, closeID: String, dismiss: @escaping () -> Void) -> some View {
@@ -486,7 +736,7 @@ struct ContentView: View {
     private var cacheLibraryListScreen: some View {
         VStack(spacing: 0) {
             nativeListHeader(title: "Cache Library", closeID: "cache-library-close") {
-                isCacheLibraryPresented = false
+                dismissFullscreen(.cacheLibrary)
             }
             Text(cacheModel.statusMessage)
                 .font(.callout)
@@ -532,7 +782,7 @@ struct ContentView: View {
                             Button {
                                 Task {
                                     await playCachedItem(item)
-                                    isCacheLibraryPresented = false
+                                    dismissFullscreen(.cacheLibrary)
                                 }
                             } label: {
                                 CacheLibraryRow(item: item)
@@ -584,7 +834,7 @@ struct ContentView: View {
         } message: { item in
             Text("Delete \(item.displayTitle) from the cache server.")
         }
-        .onExitCommand { isCacheLibraryPresented = false }
+        .onExitCommand { dismissFullscreen(.cacheLibrary) }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color.black.ignoresSafeArea())
         .preferredColorScheme(.dark)
@@ -592,10 +842,18 @@ struct ContentView: View {
 
     private var animeTimetableListScreen: some View {
         VStack(spacing: 0) {
-            nativeListHeader(title: "Anime Timetable", closeID: "bilibili-pgc-anime-close") {
-                closePgcBrowseList()
-            }
+            Text("Anime Timetable")
+                .font(.title2.weight(.semibold))
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 72)
+                .padding(.top, 24)
             List {
+                if cacheModel.bilibiliPgcBrowseEndpoint == nil {
+                    Section {
+                        Text("Connect to a cache server in Settings to load the anime timetable.")
+                            .foregroundStyle(.secondary)
+                    }
+                }
                 if bilibiliModel.isResolving {
                     Section {
                         ProgressView("Resolving selected season")
@@ -656,21 +914,29 @@ struct ContentView: View {
                     }
                 }
             }
-            .accessibilityIdentifier("bilibili-pgc-anime-list")
+            .accessibilityIdentifier("anime-timetable-list")
         }
-        .task { await pgcBrowseModel.loadAnimeTimetable() }
-        .onExitCommand { closePgcBrowseList() }
+        .task(id: cacheModel.bilibiliPgcBrowseEndpoint?.displayAddress) {
+            await pgcBrowseModel.loadAnimeTimetable()
+        }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color.black.ignoresSafeArea())
-        .preferredColorScheme(.dark)
     }
 
     private var movieIndexListScreen: some View {
         VStack(spacing: 0) {
-            nativeListHeader(title: "Movie Index", closeID: "bilibili-pgc-movie-close") {
-                closePgcBrowseList()
-            }
+            Text("Movies")
+                .font(.title2.weight(.semibold))
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 72)
+                .padding(.top, 24)
             List {
+                if cacheModel.bilibiliPgcBrowseEndpoint == nil {
+                    Section {
+                        Text("Connect to a cache server in Settings to load the movie index.")
+                            .foregroundStyle(.secondary)
+                    }
+                }
                 if bilibiliModel.isResolving {
                     Section { ProgressView("Resolving selected season") }
                 }
@@ -759,19 +1025,19 @@ struct ContentView: View {
                     Section { Text("Movie page limit reached.").foregroundStyle(.secondary) }
                 }
             }
-            .accessibilityIdentifier("bilibili-pgc-movie-list")
+            .accessibilityIdentifier("movie-index-list")
         }
-        .task { await pgcBrowseModel.loadMovies() }
-        .onExitCommand { closePgcBrowseList() }
+        .task(id: cacheModel.bilibiliPgcBrowseEndpoint?.displayAddress) {
+            await pgcBrowseModel.loadMovies()
+        }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color.black.ignoresSafeArea())
-        .preferredColorScheme(.dark)
     }
 
     private var bilibiliCandidatesListScreen: some View {
         VStack(spacing: 0) {
             nativeListHeader(title: "Resolved Candidates", closeID: "bilibili-candidates-close") {
-                areBilibiliCandidatesPresented = false
+                dismissFullscreen(.bilibiliCandidates)
             }
             List {
                 Section("Selection") {
@@ -876,7 +1142,7 @@ struct ContentView: View {
             }
             .accessibilityIdentifier("bilibili-candidates-list")
         }
-        .onExitCommand { areBilibiliCandidatesPresented = false }
+        .onExitCommand { dismissFullscreen(.bilibiliCandidates) }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color.black.ignoresSafeArea())
         .preferredColorScheme(.dark)
@@ -885,7 +1151,7 @@ struct ContentView: View {
     private var bilibiliResultsListScreen: some View {
         VStack(spacing: 0) {
             nativeListHeader(title: "Task Results", closeID: "bilibili-results-close") {
-                areBilibiliResultsPresented = false
+                dismissFullscreen(.bilibiliResults)
             }
             List {
                 Section("Task") {
@@ -968,7 +1234,7 @@ struct ContentView: View {
             }
             .accessibilityIdentifier("bilibili-results-list")
         }
-        .onExitCommand { areBilibiliResultsPresented = false }
+        .onExitCommand { dismissFullscreen(.bilibiliResults) }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color.black.ignoresSafeArea())
         .preferredColorScheme(.dark)
@@ -980,7 +1246,7 @@ struct ContentView: View {
             Button {
                 Task {
                     await playBilibiliTaskResult(result)
-                    areBilibiliResultsPresented = false
+                    dismissFullscreen(.bilibiliResults)
                 }
             } label: {
                 Label("Play", systemImage: "play.fill").frame(maxWidth: .infinity, alignment: .leading)
@@ -1164,6 +1430,19 @@ struct ContentView: View {
                 }
                 .focused($focusedControl, equals: .bilibiliField)
 
+            Button {
+                Task {
+                    await bilibiliModel.submit(serverAddressText: cacheModel.serverAddressText)
+                }
+            } label: {
+                Label(bilibiliModel.submitButtonTitle, systemImage: "plus.circle.fill")
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(!bilibiliModel.canSubmit)
+            .focused($focusedControl, equals: .bilibiliSubmitButton)
+            .accessibilityIdentifier("bilibili-submit")
+
             Picker("Mode", selection: $bilibiliModel.submissionMode) {
                 ForEach(BilibiliTaskSubmissionMode.allCases) { mode in
                     Text(mode.title).tag(mode)
@@ -1266,18 +1545,6 @@ struct ContentView: View {
             }
 
             HStack(spacing: 12) {
-                Button {
-                    Task {
-                        await bilibiliModel.submit(serverAddressText: cacheModel.serverAddressText)
-                    }
-                } label: {
-                    Label(bilibiliModel.submitButtonTitle, systemImage: "plus.circle.fill")
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(!bilibiliModel.canSubmit)
-                .focused($focusedControl, equals: .bilibiliSubmitButton)
-                .accessibilityIdentifier("bilibili-submit")
-
                 Button {
                     Task {
                         await playBilibiliTask()
@@ -1513,97 +1780,77 @@ struct ContentView: View {
         return "Showing \(loadedCount) of \(totalCount) \(noun)"
     }
 
-    private var playbackArea: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            playerSurface
-            PlaybackTimelineStatus(model: model)
+    private func nativePlayerScreen(_ player: AVPlayer) -> some View {
+        ZStack(alignment: .topLeading) {
+            NativePlayerControllerRepresentable(
+                player: player,
+                model: model,
+                onRequestDismiss: {
+                    guard model.player === player else { return }
+                    dismissFullscreen(.player)
+                }
+            )
+            .ignoresSafeArea()
+
+            if bilibiliModel.canRetryTaskUpdates {
+                Button {
+                    bilibiliModel.retryTaskUpdates()
+                } label: {
+                    Label("Reconnect Updates", systemImage: "arrow.clockwise")
+                }
+                .accessibilityIdentifier("bilibili.watch.retry.fullscreen")
+                .focusSection()
+                .padding(.top, 48)
+                .padding(.trailing, 64)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+            }
+
             if isUITesting {
-                PlaybackResumePositionObservationStatus(model: model)
+                PlayerFullscreenTestingOverlay(model: model, bilibiliModel: bilibiliModel)
+                    .padding(.top, 48)
+                    .padding(.leading, 64)
+                    .allowsHitTesting(false)
             }
-            playbackControls
-        }
-    }
 
-    private var playerSurface: some View {
-        Group {
-            if let player = model.player {
-                if model.isPlaybackPositionUnrestored {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 8)
-                            .fill(.white.opacity(0.08))
-                        if model.playbackState == .buffering {
-                            ProgressView()
-                                .controlSize(.small)
-                        }
+            if let fullscreenResumeFailure {
+                VStack(alignment: .leading, spacing: 16) {
+                    Text("Playback position not restored")
+                        .font(.headline)
+                    Text(fullscreenResumeFailure)
+                        .font(.callout)
+                    Button(action: retryFullscreenResume) {
+                        Label("Retry Resume", systemImage: "arrow.clockwise")
                     }
-                    .accessibilityElement(children: .ignore)
-                    .accessibilityLabel("Playback position pending")
-                    .accessibilityIdentifier("player-resume-pending")
-                } else {
-                    VideoPlayer(player: player)
-                        .id(model.loadedURL)
+                    .focused($focusedControl, equals: .retryFullscreenResume)
+                    .accessibilityIdentifier("fullscreen-resume-retry")
                 }
-            } else {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 8)
-                        .fill(.white.opacity(0.08))
-                    Text("Enter a local or remote stream URL")
-                        .foregroundStyle(.secondary)
-                }
-                .accessibilityIdentifier("player-empty-state")
+                .padding(24)
+                .background(Color.black.opacity(0.9), in: RoundedRectangle(cornerRadius: 8))
+                .padding(.top, 48)
+                .padding(.leading, 64)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .accessibilityIdentifier("fullscreen-resume-failure")
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-
-    private var playbackControls: some View {
-        TimelineView(.periodic(from: .now, by: 0.5)) { _ in
-            HStack(spacing: 12) {
-                Button {
-                    model.togglePlayback()
-                } label: {
-                    let isPaused = !model.playbackState.canPause
-                    Label(isPaused ? "Resume" : "Pause", systemImage: isPaused ? "play.fill" : "pause.fill")
-                }
-                .accessibilityIdentifier("playback-toggle")
-                .focused($focusedControl, equals: .playbackToggleButton)
-                .disabled(model.player == nil)
-
-                Button {
-                    model.skipBackward()
-                } label: {
-                    Label("10s", systemImage: "gobackward.10")
-                }
-                .accessibilityIdentifier("playback-skip-backward")
-                .focused($focusedControl, equals: .playbackSkipBackwardButton)
-                .disabled(!model.canUsePlaybackControls)
-
-                Button {
-                    model.skipForward()
-                } label: {
-                    Label("10s", systemImage: "goforward.10")
-                }
-                .accessibilityIdentifier("playback-skip-forward")
-                .focused($focusedControl, equals: .playbackSkipForwardButton)
-                .disabled(!model.canUsePlaybackControls)
-
-                Picker("Speed", selection: playbackSpeedBinding) {
-                    ForEach(PlayerPlaybackSpeed.allCases) { speed in
-                        Text(speed.displayTitle).tag(speed)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .frame(width: 360)
-                .accessibilityIdentifier("playback-speed")
-            }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("player-fullscreen")
+        .background(Color.black.ignoresSafeArea())
+        .onExitCommand { dismissFullscreen(.player) }
+        .task(id: fullscreenResumeAttempt?.id) {
+            guard let attempt = fullscreenResumeAttempt else { return }
+            await restoreFullscreenPosition(attempt)
         }
+        .preferredColorScheme(.dark)
     }
 
-    private var playbackSpeedBinding: Binding<PlayerPlaybackSpeed> {
-        Binding(
-            get: { model.playbackSpeed },
-            set: { model.setPlaybackSpeed($0) }
-        )
+    private func armPlaybackPresentation(returningTo tab: HomeTab, focus: FocusedControl) {
+        retainedFullscreenPosition = nil
+        fullscreenResumeAttempt = nil
+        fullscreenResumeFailure = nil
+        playbackReturnTab = tab
+        playbackReturnFocus = focus
+        isPlaybackPresentationPending = true
+        presentPendingPlaybackIfReady()
     }
 
     private func playCachedItem(_ item: CacheLibraryItem) async {
@@ -1621,6 +1868,7 @@ struct ContentView: View {
         bilibiliModel.clearPlaybackStatus()
         cacheModel.finishPreparedPlayback(for: item, didStartPlayback: didStartPlayback)
         if didStartPlayback {
+            armPlaybackPresentation(returningTo: .cache, focus: .cacheLibraryOpen)
             await refreshPlaybackProgressStatus()
         }
     }
@@ -1711,6 +1959,7 @@ struct ContentView: View {
         )
         bilibiliModel.finishPreparedPlayback(didStartPlayback: didStartPlayback)
         if didStartPlayback {
+            armPlaybackPresentation(returningTo: selectedHomeTab, focus: .bilibiliSubmitButton)
             await refreshPlaybackProgressStatus()
         }
     }
@@ -1733,6 +1982,7 @@ struct ContentView: View {
         )
         bilibiliModel.finishPreparedPlayback(result: result, didStartPlayback: didStartPlayback)
         if didStartPlayback {
+            armPlaybackPresentation(returningTo: .cache, focus: .bilibiliResultsOpen)
             await refreshPlaybackProgressStatus()
         }
     }
@@ -1765,6 +2015,7 @@ struct ContentView: View {
             )
         }
         if didStartPlayback {
+            armPlaybackPresentation(returningTo: selectedHomeTab, focus: .bilibiliContinueButton)
             await refreshPlaybackProgressStatus()
         }
     }
@@ -1772,7 +2023,11 @@ struct ContentView: View {
     private func loadManualStream() {
         cacheModel.clearPlaybackStatus()
         bilibiliModel.clearPlaybackStatus()
+        let previousPlayer = model.player
         model.load()
+        if let player = model.player, player !== previousPlayer {
+            armPlaybackPresentation(returningTo: .settings, focus: .playButton)
+        }
     }
 
     private func stopManualStream() {
@@ -1809,6 +2064,153 @@ struct ContentView: View {
     private func refreshPlaybackProgressStatus() async {
         await model.flushPlaybackProgressReports()
         await cacheModel.refreshHLSCacheStatus()
+    }
+}
+
+@MainActor
+private struct NativePlayerControllerRepresentable: UIViewControllerRepresentable {
+    let player: AVPlayer
+    let model: PlayerViewModel
+    let onRequestDismiss: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(model: model, onRequestDismiss: onRequestDismiss)
+    }
+
+    func makeUIViewController(context: Context) -> AVPlayerViewController {
+        let controller = AVPlayerViewController()
+        controller.player = player
+        controller.showsPlaybackControls = true
+        controller.delegate = context.coordinator
+        context.coordinator.observeDefaultRate(of: player)
+        updateNativeSpeeds(on: controller)
+        return controller
+    }
+
+    func updateUIViewController(_ controller: AVPlayerViewController, context: Context) {
+        context.coordinator.onRequestDismiss = onRequestDismiss
+        controller.delegate = context.coordinator
+        if controller.player !== player {
+            controller.player = player
+        }
+        context.coordinator.observeDefaultRate(of: player)
+        updateNativeSpeeds(on: controller)
+    }
+
+    static func dismantleUIViewController(_ controller: AVPlayerViewController, coordinator: Coordinator) {
+        coordinator.onRequestDismiss = nil
+        controller.delegate = nil
+        controller.player = nil
+    }
+
+    private func updateNativeSpeeds(on controller: AVPlayerViewController) {
+        guard #available(tvOS 16.0, *) else { return }
+        let speeds = PlayerPlaybackSpeed.allCases.map {
+            AVPlaybackSpeed(rate: $0.rate, localizedName: $0.displayTitle)
+        }
+        if controller.speeds.map(\.rate) != speeds.map(\.rate) {
+            controller.speeds = speeds
+        }
+        if player.defaultRate == model.playbackSpeed.rate,
+            controller.selectedSpeed?.rate != model.playbackSpeed.rate,
+            let selectedSpeed = controller.speeds.first(where: { $0.rate == model.playbackSpeed.rate })
+        {
+            controller.selectSpeed(selectedSpeed)
+        }
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, AVPlayerViewControllerDelegate {
+        private let model: PlayerViewModel
+        var onRequestDismiss: (() -> Void)?
+        private weak var observedPlayer: AVPlayer?
+        private var rateObservation: NSKeyValueObservation?
+
+        init(
+            model: PlayerViewModel,
+            onRequestDismiss: @escaping () -> Void
+        ) {
+            self.model = model
+            self.onRequestDismiss = onRequestDismiss
+            super.init()
+        }
+
+        nonisolated func playerViewControllerShouldDismiss(_ playerViewController: AVPlayerViewController) -> Bool {
+            Task { @MainActor [weak self] in
+                self?.onRequestDismiss?()
+            }
+            return false
+        }
+
+        func observeDefaultRate(of player: AVPlayer) {
+            guard observedPlayer !== player else { return }
+            rateObservation = nil
+            observedPlayer = player
+            rateObservation = player.observe(\.defaultRate, options: [.new]) { [weak self] _, change in
+                guard let rate = change.newValue else { return }
+                Task { @MainActor [weak self] in
+                    self?.synchronizeModelSpeed(to: rate)
+                }
+            }
+        }
+
+        private func synchronizeModelSpeed(to rate: Float) {
+            guard let speed = PlayerPlaybackSpeed.allCases.first(where: { abs($0.rate - rate) < 0.001 }),
+                model.playbackSpeed != speed
+            else {
+                return
+            }
+            model.setPlaybackSpeed(speed)
+        }
+    }
+}
+
+private struct PlayerFullscreenTestingOverlay: View {
+    @ObservedObject var model: PlayerViewModel
+    @ObservedObject var bilibiliModel: BilibiliTaskViewModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Fullscreen Playback")
+                .font(.caption.weight(.semibold))
+            PlaybackTimelineStatus(model: model)
+
+            if bilibiliModel.currentTask != nil || bilibiliModel.isSubmitting || bilibiliModel.isResolving {
+                Text(bilibiliModel.statusMessage)
+                    .font(.caption)
+                    .accessibilityIdentifier("bilibili-task-status")
+                if let task = bilibiliModel.currentTask {
+                    Text(task.state.lowercased())
+                        .font(.caption)
+                        .accessibilityIdentifier("bilibili-fullscreen-task-state")
+                }
+                if bilibiliModel.isReconnecting {
+                    Text("Reconnecting task updates")
+                        .font(.caption)
+                        .accessibilityIdentifier("bilibili.watch.status")
+                }
+                if let message = bilibiliModel.watchErrorMessage {
+                    Text(message)
+                        .font(.caption)
+                        .accessibilityIdentifier("bilibili.watch.error")
+                }
+                if bilibiliModel.canRetryTaskUpdates {
+                    Text("Reconnect Updates available")
+                        .font(.caption)
+                        .accessibilityIdentifier("bilibili.watch.retry-available")
+                }
+            }
+
+            if let notice = bilibiliModel.fetchNotice {
+                BilibiliFetchNoticeRow(notice: notice)
+                    .accessibilityIdentifier("bilibili-fetch-notice")
+            }
+            PlaybackResumePositionObservationStatus(model: model)
+        }
+        .padding(16)
+        .background(.black.opacity(0.68), in: RoundedRectangle(cornerRadius: 8))
+        .accessibilityElement(children: .contain)
+        .focusable(false)
     }
 }
 
