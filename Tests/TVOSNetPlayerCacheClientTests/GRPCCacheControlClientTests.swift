@@ -106,6 +106,51 @@ final class GRPCCacheControlClientTests: XCTestCase {
         XCTAssertEqual(client.loginStartCallOptions.timeout, .seconds(90))
     }
 
+    func testPgcProtoMappingPreservesWireValuesAndZeroNextPageMeansEnd() {
+        var title = TvosNetPlayer_V1_BilibiliPgcTitle()
+        title.seasonID = 9_876_543_210
+        title.title = "Series"
+        title.subtitle = "Season subtitle"
+        var day = TvosNetPlayer_V1_BilibiliAnimeTimetableDay()
+        day.date = "2026-05-31"
+        day.dateTs = -123
+        day.isToday = true
+        day.titles = [title]
+
+        let mappedDay = BilibiliAnimeTimetableDay(day)
+        XCTAssertEqual(
+            mappedDay,
+            BilibiliAnimeTimetableDay(
+                date: "2026-05-31",
+                dateTimestamp: -123,
+                isToday: true,
+                titles: [BilibiliPgcTitle(seasonID: 9_876_543_210, title: "Series", subtitle: "Season subtitle")]
+            ))
+
+        var moviePage = TvosNetPlayer_V1_BilibiliMoviePage()
+        moviePage.titles = [title]
+        moviePage.nextPage = 0
+        XCTAssertNil(BilibiliMoviePage(moviePage).nextPage)
+        moviePage.nextPage = 3
+        XCTAssertEqual(BilibiliMoviePage(moviePage).nextPage, 3)
+    }
+
+    func testPgcBrowseCapabilityUsesServerCapabilityName() {
+        XCTAssertEqual(
+            String(describing: TvosNetPlayer_V1_ServerCapability.bilibiliPgcBrowse),
+            CacheServerCapability.bilibiliPgcBrowse
+        )
+        let summary = CacheServerSummary(
+            id: "server",
+            name: "Server",
+            version: "1",
+            mediaBaseURIs: [],
+            capabilities: [CacheServerCapability.bilibiliPgcBrowse]
+        )
+
+        XCTAssertTrue(summary.supportsBilibiliPgcBrowse)
+    }
+
     func testLoginStartDeadlineDoesNotShortenLongerConfiguredTimeout() {
         let client = GRPCCacheControlClient(
             endpoint: CacheServerEndpoint(host: "localhost"),

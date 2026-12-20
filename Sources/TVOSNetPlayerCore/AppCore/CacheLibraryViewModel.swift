@@ -37,6 +37,7 @@ public final class CacheLibraryViewModel: ObservableObject {
     @Published public private(set) var deletingItemIDs: Set<String> = []
     @Published public private(set) var canDeleteLibraryItems = false
     @Published public private(set) var supportsResolverSettingsWrite = false
+    @Published public private(set) var supportsBilibiliPgcBrowse = false
     @Published public private(set) var resolverSettingsEndpoint: CacheServerEndpoint?
     @Published public private(set) var mediaDirectorySettingsEndpoint: CacheServerEndpoint?
 
@@ -83,6 +84,16 @@ public final class CacheLibraryViewModel: ObservableObject {
 
     public var hasServerAddress: Bool {
         !serverAddressText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    public var bilibiliPgcBrowseEndpoint: CacheServerEndpoint? {
+        guard supportsBilibiliPgcBrowse,
+            let loadedEndpoint,
+            CacheServerEndpoint.normalized(from: serverAddressText) == loadedEndpoint
+        else {
+            return nil
+        }
+        return loadedEndpoint
     }
 
     public var hasMoreItems: Bool {
@@ -229,6 +240,7 @@ public final class CacheLibraryViewModel: ObservableObject {
             serverName = serverInfo.name.isEmpty ? endpoint.displayAddress : serverInfo.name
             canDeleteLibraryItems = serverInfo.supportsLibraryItemDelete
             supportsResolverSettingsWrite = serverInfo.supportsResolverSettingsWrite
+            supportsBilibiliPgcBrowse = serverInfo.supportsBilibiliPgcBrowse
             resolverSettingsEndpoint = serverInfo.supportsResolverSettingsWrite ? endpoint : nil
             mediaDirectorySettingsEndpoint = serverInfo.supportsMediaDirectorySettings ? endpoint : nil
             self.cacheRoots = cacheRoots
@@ -252,6 +264,7 @@ public final class CacheLibraryViewModel: ObservableObject {
             }
 
             loadedEndpoint = nil
+            supportsBilibiliPgcBrowse = false
             supportsResolverSettingsWrite = false
             resolverSettingsEndpoint = nil
             mediaDirectorySettingsEndpoint = nil
@@ -759,6 +772,7 @@ public final class CacheLibraryViewModel: ObservableObject {
     private func clearLoadedLibrary(statusMessage: String, errorMessage: String?) {
         invalidateHLSCacheStatusRefresh()
         loadedEndpoint = nil
+        supportsBilibiliPgcBrowse = false
         supportsResolverSettingsWrite = false
         resolverSettingsEndpoint = nil
         mediaDirectorySettingsEndpoint = nil

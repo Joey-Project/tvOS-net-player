@@ -29,6 +29,9 @@ service LibraryService {
 }
 
 service TaskService {
+  // Public catalog metadata only. Browsing never starts a media task.
+  rpc GetBilibiliAnimeTimetable(GetBilibiliAnimeTimetableRequest) returns (BilibiliAnimeTimetable);
+  rpc ListBilibiliMovies(ListBilibiliMoviesRequest) returns (BilibiliMoviePage);
   rpc ResolveBilibiliInput(ResolveBilibiliInputRequest) returns (BilibiliResolveResult);
   rpc StartBilibiliResolution(StartBilibiliResolutionRequest) returns (BilibiliResolutionPage);
   rpc ListBilibiliResolutionCandidates(ListBilibiliResolutionCandidatesRequest) returns (BilibiliResolutionPage);
@@ -100,6 +103,38 @@ enum ServerCapability {
   SERVER_CAPABILITY_HLS_PLAYBACK_CONTEXT = 21;
   SERVER_CAPABILITY_HLS_PLAYBACK_READER_BINDING = 22;
   SERVER_CAPABILITY_MEDIA_DIRECTORY_SETTINGS = 23;
+  SERVER_CAPABILITY_BILIBILI_PGC_BROWSE = 24;
+}
+
+message GetBilibiliAnimeTimetableRequest {}
+
+message ListBilibiliMoviesRequest {
+  // Zero selects page one. The server controls page size.
+  uint32 page = 1;
+}
+
+// Select the season using the existing Bilibili resolution V2 flow.
+message BilibiliPgcTitle {
+  uint64 season_id = 1;
+  string title = 2;
+  string subtitle = 3;
+}
+
+message BilibiliAnimeTimetableDay {
+  string date = 1;
+  int64 date_ts = 2;
+  bool is_today = 3;
+  repeated BilibiliPgcTitle titles = 4;
+}
+
+message BilibiliAnimeTimetable {
+  repeated BilibiliAnimeTimetableDay days = 1;
+}
+
+message BilibiliMoviePage {
+  repeated BilibiliPgcTitle titles = 1;
+  // Zero indicates there is no further page.
+  uint32 next_page = 2;
 }
 
 message GetMediaDirectorySettingsRequest {}

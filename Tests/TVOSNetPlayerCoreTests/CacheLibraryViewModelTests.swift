@@ -94,6 +94,62 @@ final class CacheLibraryViewModelTests: XCTestCase {
     }
 
     @MainActor
+    func testPgcBrowseCapabilityIsBoundToLoadedEndpointAndClearedWhenServerChanges() async {
+        let client = FakeCacheControlClient(
+            serverInfo: .fixture(capabilities: [CacheServerCapability.bilibiliPgcBrowse]),
+            items: [],
+            playbackSource: .fixture()
+        )
+        let model = CacheLibraryViewModel(
+            defaultServerAddressText: "pgc.local",
+            defaults: defaults,
+            clientFactory: { _ in client }
+        )
+
+        let result = await model.refresh()
+
+        XCTAssertEqual(result, .succeeded)
+        XCTAssertTrue(model.supportsBilibiliPgcBrowse)
+        XCTAssertEqual(model.bilibiliPgcBrowseEndpoint?.displayAddress, "pgc.local:50051")
+
+        model.serverAddressText = "other.local:50051"
+
+        XCTAssertFalse(model.supportsBilibiliPgcBrowse)
+        XCTAssertNil(model.bilibiliPgcBrowseEndpoint)
+    }
+
+    @MainActor
+    func testPgcBrowseCapabilityClearsAfterCacheServerRefreshFails() async {
+        let supportedClient = FakeCacheControlClient(
+            serverInfo: .fixture(capabilities: [CacheServerCapability.bilibiliPgcBrowse]),
+            items: [],
+            playbackSource: .fixture()
+        )
+        let offlineClient = FakeCacheControlClient(
+            serverInfo: .fixture(capabilities: [CacheServerCapability.bilibiliPgcBrowse]),
+            items: [],
+            playbackSource: .fixture(),
+            getServerInfoError: .serverUnavailable
+        )
+        let clientFactory = CacheLibraryTestClientFactory([supportedClient, offlineClient])
+        let model = CacheLibraryViewModel(
+            defaultServerAddressText: "pgc.local",
+            defaults: defaults,
+            clientFactory: { _ in clientFactory.next() }
+        )
+
+        let firstRefreshResult = await model.refresh()
+        XCTAssertEqual(firstRefreshResult, .succeeded)
+        XCTAssertNotNil(model.bilibiliPgcBrowseEndpoint)
+
+        let secondRefreshResult = await model.refresh()
+        XCTAssertEqual(secondRefreshResult, .failed)
+
+        XCTAssertFalse(model.supportsBilibiliPgcBrowse)
+        XCTAssertNil(model.bilibiliPgcBrowseEndpoint)
+    }
+
+    @MainActor
     func testResolverSettingsRevisionConflictReloadsAndDiscardsDraft() async throws {
         let original = resolverSettingsFixture(revision: 4)
         let latest = ResolverSettingsSnapshot(
@@ -3213,6 +3269,24 @@ private actor FakeCacheControlClient: CacheControlClient {
 
 private enum FakeCacheError: Error {
     case serverUnavailable
+}
+
+private final class CacheLibraryTestClientFactory: @unchecked Sendable {
+    private let lock = NSLock()
+    private let clients: [any CacheControlClient]
+    private var nextClientIndex = 0
+
+    init(_ clients: [any CacheControlClient]) {
+        self.clients = clients
+    }
+
+    func next() -> any CacheControlClient {
+        lock.lock()
+        defer { lock.unlock() }
+        let client = clients[min(nextClientIndex, clients.count - 1)]
+        nextClientIndex += 1
+        return client
+    }
 }
 
 extension CacheServerSummary {

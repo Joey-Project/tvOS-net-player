@@ -231,6 +231,10 @@ public struct CacheServerSummary: Equatable, Sendable {
         capabilities.contains(CacheServerCapability.bilibiliResolve)
     }
 
+    public var supportsBilibiliPgcBrowse: Bool {
+        capabilities.contains(CacheServerCapability.bilibiliPgcBrowse)
+    }
+
     public var supportsBilibiliTaskSelection: Bool {
         capabilities.contains(CacheServerCapability.bilibiliTaskSelection)
     }
@@ -449,6 +453,43 @@ public enum CacheServerCapability {
     public static let hlsRenditionCatalog = "hlsRenditionCatalog"
     public static let hlsPlaybackContext = "hlsPlaybackContext"
     public static let hlsPlaybackReaderBinding = "hlsPlaybackReaderBinding"
+    public static let bilibiliPgcBrowse = "bilibiliPgcBrowse"
+}
+
+public struct BilibiliPgcTitle: Equatable, Sendable {
+    public let seasonID: UInt64
+    public let title: String
+    public let subtitle: String
+
+    public init(seasonID: UInt64, title: String, subtitle: String) {
+        self.seasonID = seasonID
+        self.title = title
+        self.subtitle = subtitle
+    }
+}
+
+public struct BilibiliAnimeTimetableDay: Equatable, Sendable {
+    public let date: String
+    public let dateTimestamp: Int64
+    public let isToday: Bool
+    public let titles: [BilibiliPgcTitle]
+
+    public init(date: String, dateTimestamp: Int64, isToday: Bool, titles: [BilibiliPgcTitle]) {
+        self.date = date
+        self.dateTimestamp = dateTimestamp
+        self.isToday = isToday
+        self.titles = titles
+    }
+}
+
+public struct BilibiliMoviePage: Equatable, Sendable {
+    public let titles: [BilibiliPgcTitle]
+    public let nextPage: UInt32?
+
+    public init(titles: [BilibiliPgcTitle], nextPage: UInt32?) {
+        self.titles = titles
+        self.nextPage = nextPage
+    }
 }
 
 public enum BilibiliCredentialReadiness: String, Equatable, Sendable {

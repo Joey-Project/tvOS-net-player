@@ -24,6 +24,8 @@ public protocol CacheControlClient: Sendable {
     ) async throws -> MediaDirectorySettingsSnapshot
     func checkHealth() async throws -> CacheHealthStatus
     func getBilibiliCredentialStatus() async throws -> BilibiliCredentialStatus
+    func getBilibiliAnimeTimetable() async throws -> [BilibiliAnimeTimetableDay]
+    func listBilibiliMovies(page: UInt32) async throws -> BilibiliMoviePage
     func listBilibiliCredentialProfiles() async throws -> BilibiliCredentialProfilesSummary
     func startBilibiliLoginSession(
         profileID: String,
@@ -170,6 +172,11 @@ public struct CacheControlClientUnsupportedOperation: Error, Equatable, Sendable
         code: "media_directory_settings",
         message: "Media directory settings are not supported by this cache server."
     )
+
+    public static let bilibiliPgcBrowse = CacheControlClientUnsupportedOperation(
+        code: "bilibili_pgc_browse",
+        message: "Bilibili PGC browsing is not supported by this cache server."
+    )
 }
 
 public struct CacheControlClientRequestValidationError: Error, Equatable, Sendable {
@@ -188,6 +195,14 @@ public struct CacheControlClientRequestValidationError: Error, Equatable, Sendab
 }
 
 public extension CacheControlClient {
+    func getBilibiliAnimeTimetable() async throws -> [BilibiliAnimeTimetableDay] {
+        throw CacheControlClientUnsupportedOperation.bilibiliPgcBrowse
+    }
+
+    func listBilibiliMovies(page: UInt32) async throws -> BilibiliMoviePage {
+        throw CacheControlClientUnsupportedOperation.bilibiliPgcBrowse
+    }
+
     func getResolverSettings() async throws -> ResolverSettingsSnapshot {
         throw CacheControlClientUnsupportedFeature.resolverSettings
     }

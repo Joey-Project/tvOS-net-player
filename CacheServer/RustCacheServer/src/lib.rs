@@ -3,6 +3,7 @@ mod bilibili_credential_bindings;
 mod bilibili_credentials;
 mod bilibili_login;
 mod bilibili_login_http;
+mod bilibili_pgc_browse;
 mod bilibili_playback;
 mod bilibili_resolution;
 pub mod bilibili_worker;
@@ -58,6 +59,7 @@ use std::{
 
 use axum::{Router, routing::get};
 use bbdown_adapter::BbdownBilibiliAdapter;
+use bilibili_pgc_browse::BilibiliPgcBrowse;
 use bilibili_resolution::{BilibiliResolutionStore, MAX_BILIBILI_RESOLUTION_BLOCKING_OPERATIONS};
 use bilibili_worker::{
     BilibiliDownloadAdapter, run_bilibili_task_worker, run_pending_file_cleanup_worker,
@@ -158,6 +160,7 @@ pub struct AppState {
     pub(crate) hls_playback_contexts: HlsPlaybackContextStore,
     pub(crate) hls_playback_progress: HlsPlaybackProgressTracker,
     pub(crate) bilibili_login: bilibili_login::BilibiliLoginManager,
+    pub(crate) bilibili_pgc_browse: BilibiliPgcBrowse,
     pub(crate) resolver_settings: Arc<resolver_settings::ResolverSettingsStore>,
     pub(crate) resolver_routing: Arc<resolver_routing::ResolverRoutingState>,
     pub(crate) cdn_history: Arc<CdnHistory>,
@@ -895,6 +898,7 @@ impl AppState {
             hls_playback_contexts,
             hls_playback_progress,
             bilibili_login: bilibili_login::BilibiliLoginManager::default(),
+            bilibili_pgc_browse: BilibiliPgcBrowse::new(),
             resolver_settings,
             resolver_routing,
             cdn_history,

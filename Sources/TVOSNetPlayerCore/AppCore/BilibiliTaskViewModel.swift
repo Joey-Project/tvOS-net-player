@@ -457,7 +457,13 @@ public final class BilibiliTaskViewModel: ObservableObject {
     private static let cacheServerAddressGuidance =
         "Use a cache server address or URL, such as mac-mini.local:50051 or https://cache.example.com."
 
-    @Published public var sourceText: String
+    @Published public var sourceText: String {
+        didSet {
+            if oldValue != sourceText {
+                requiresExplicitCandidateSelection = false
+            }
+        }
+    }
     @Published public var qualityPreference: String
     @Published public var encodingPreference: String
     @Published public var audioLanguagePreference: String
@@ -572,6 +578,7 @@ public final class BilibiliTaskViewModel: ObservableObject {
     private var watchReconciliationTask: Task<Void, Never>?
     private var watchReconciliationGeneration: Int?
     private var operationSequence = 0
+    private var activePgcResolutionSequence: Int?
     private var taskWatchGeneration = 0
     private var taskSnapshotGeneration = 0
     private var taskWatchActivityGeneration = 0
@@ -586,6 +593,7 @@ public final class BilibiliTaskViewModel: ObservableObject {
     private var resolutionPageToken = ""
     private var resolutionSnapshotID = ""
     private var resolutionTotalSize: UInt64 = 0
+    private var requiresExplicitCandidateSelection = false
     private var candidatePageSequence = 0
     private var candidateAutoAttemptedPageTokens: Set<String> = []
     private var taskResultItems: [CacheTaskResult] = []
@@ -683,6 +691,10 @@ public final class BilibiliTaskViewModel: ObservableObject {
 
     public var canSubmit: Bool {
         guard !isSubmitting, !isResolving, !isCancelling else {
+            return false
+        }
+
+        if requiresExplicitCandidateSelection, !isWaitingForCandidateSelection {
             return false
         }
 
@@ -787,8 +799,12 @@ public final class BilibiliTaskViewModel: ObservableObject {
             && !isResolving
             && !isCancelling
             && currentTask == nil
-            && resolvedInputMatchesSource
+            && (resolvedInputMatchesSource || requiresExplicitCandidateSelection)
             && !sourceText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    public var canPreparePgcSeason: Bool {
+        !isSubmitting && !isResolving && !isCancelling && !isRestoringTask && currentTask == nil
     }
 
     public var canClearCandidateSelection: Bool {
@@ -817,8 +833,9 @@ public final class BilibiliTaskViewModel: ObservableObject {
 
     public var isWaitingForCandidateSelection: Bool {
         resolvedInputMatchesSource
-            && resolutionTotalSize > 1
             && currentTask == nil
+            && resolutionTotalSize > 0
+            && (resolutionTotalSize > 1 || requiresExplicitCandidateSelection)
     }
 
     public var selectedCandidate: BilibiliResolvedCandidate? {
@@ -2434,12 +2451,81 @@ public final class BilibiliTaskViewModel: ObservableObject {
 
         let options = currentResolutionOptions
 
+        _ = await resolveInputWithoutSubmitting(
+            source: source,
+            endpoint: endpoint,
+            options: options,
+            requiresExplicitCandidateSelection: false
+        )
+    }
+
+    @discardableResult
+    public func resolvePgcSeason(seasonID: UInt64, serverAddressText: String) async -> Bool {
+        guard canPreparePgcSeason else {
+            errorMessage = "Finish the current Bilibili operation before selecting a PGC title."
+            return false
+        }
+        guard seasonID > 0 else {
+            errorMessage = "The selected Bilibili season ID is invalid."
+            return false
+        }
+
+        let source = "https://www.bilibili.com/bangumi/play/ss\(seasonID)"
+        sourceText = source
+        submissionMode = .playback
+        retryIntent = nil
+
+        guard let endpoint = CacheServerEndpoint.normalized(from: serverAddressText) else {
+            operationSequence += 1
+            stopWatching()
+            stopTaskResultPaging()
+            clearResolutionSession()
+            requiresExplicitCandidateSelection = true
+            activeEndpoint = nil
+            activeServerID = nil
+            activeServerSummary = nil
+            mediaBaseURIs = []
+            retryIntent = .reResolve
+            errorMessage = Self.cacheServerAddressGuidance
+            statusMessage = "Cache server address is invalid."
+            return false
+        }
+
+        return await resolveInputWithoutSubmitting(
+            source: source,
+            endpoint: endpoint,
+            options: currentResolutionOptions,
+            requiresExplicitCandidateSelection: true
+        )
+    }
+
+    public func invalidatePgcResolution() {
+        guard let sequence = activePgcResolutionSequence, sequence == operationSequence else { return }
+        operationSequence += 1
+        activePgcResolutionSequence = nil
+        discardStaleResolveSubmission(statusMessage: "Season selection cancelled.")
+    }
+
+    private func resolveInputWithoutSubmitting(
+        source: String,
+        endpoint: CacheServerEndpoint,
+        options: BilibiliPlaybackTaskOptions,
+        requiresExplicitCandidateSelection: Bool
+    ) async -> Bool {
+
         operationSequence += 1
         activePlaybackTaskID = nil
         activePlaybackResultID = nil
         candidatePageSequence += 1
         isLoadingMoreCandidates = false
         let sequence = operationSequence
+
+        activePgcResolutionSequence = requiresExplicitCandidateSelection ? sequence : nil
+
+        if requiresExplicitCandidateSelection {
+            clearResolutionSession()
+            self.requiresExplicitCandidateSelection = true
+        }
 
         stopWatching()
         stopTaskResultPaging()
@@ -2467,12 +2553,16 @@ public final class BilibiliTaskViewModel: ObservableObject {
             )
 
             guard sequence == operationSequence else {
-                return
+                return false
             }
 
+            guard !Task.isCancelled || !requiresExplicitCandidateSelection else {
+                invalidatePgcResolution()
+                return false
+            }
             guard currentSubmissionMatches(source: source, options: options) else {
                 discardStaleResolveSubmission()
-                return
+                return false
             }
 
             activeEndpoint = endpoint
@@ -2486,6 +2576,9 @@ public final class BilibiliTaskViewModel: ObservableObject {
                 options: options,
                 resetSelection: true
             )
+            if activePgcResolutionSequence == sequence {
+                activePgcResolutionSequence = nil
+            }
             isResolving = false
 
             if page.totalSize == 0 {
@@ -2495,22 +2588,31 @@ public final class BilibiliTaskViewModel: ObservableObject {
             } else {
                 statusMessage = "Bilibili input resolved."
             }
+            return true
         } catch {
             guard sequence == operationSequence else {
-                return
+                return false
             }
 
+            guard !Task.isCancelled || !requiresExplicitCandidateSelection else {
+                invalidatePgcResolution()
+                return false
+            }
             guard currentSubmissionMatches(source: source, options: options) else {
                 discardStaleResolveSubmission()
-                return
+                return false
             }
 
             currentTask = nil
+            if activePgcResolutionSequence == sequence {
+                activePgcResolutionSequence = nil
+            }
             errorMessage = Self.userFacingMessage(for: error)
             statusMessage = "Could not resolve Bilibili input."
             retryIntent = .reResolve
             isResolving = false
             isSubmitting = false
+            return false
         }
     }
 
@@ -3625,6 +3727,7 @@ public final class BilibiliTaskViewModel: ObservableObject {
                 return
             }
 
+            requiresExplicitCandidateSelection = false
             resumptionStore?.forget()
             if let serverID = activeServerID,
                 let identity = resumptionTaskIdentity(endpoint: endpoint, serverID: serverID, taskID: task.id)
@@ -3723,6 +3826,7 @@ public final class BilibiliTaskViewModel: ObservableObject {
         resolutionPageToken = ""
         resolutionSnapshotID = ""
         resolutionTotalSize = 0
+        requiresExplicitCandidateSelection = false
         candidateAutoAttemptedPageTokens = []
         isLoadingMoreCandidates = false
         resolvedInput = nil
