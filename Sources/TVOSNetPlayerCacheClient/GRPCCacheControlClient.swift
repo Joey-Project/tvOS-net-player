@@ -131,6 +131,38 @@ public final class GRPCCacheControlClient: CacheControlClient {
         }
     }
 
+    public func listMediaDirectoryChildren(
+        path: String,
+        afterName: String? = nil,
+        pageSize: Int = 100
+    ) async throws -> MediaDirectoryChildrenPage {
+        do {
+            return try await withGRPCClient(
+                transport: .http2NIOTS(
+                    target: endpoint.grpcTarget,
+                    transportSecurity: endpoint.grpcTransportSecurity
+                )
+            ) { client in
+                let service = TvosNetPlayer_V1_CacheService.Client(wrapping: client)
+                var request = TvosNetPlayer_V1_ListMediaDirectoryChildrenRequest()
+                request.path = path
+                request.afterName = afterName ?? ""
+                request.pageSize = UInt32(max(1, min(200, pageSize)))
+                let response = try await service.listMediaDirectoryChildren(request, options: callOptions)
+                return MediaDirectoryChildrenPage(
+                    directories: response.directories.map {
+                        MediaDirectoryChild(name: $0.name, path: $0.path)
+                    },
+                    nextAfterName: response.nextAfterName.isEmpty ? nil : response.nextAfterName
+                )
+            }
+        } catch let error as RPCError where error.code == .unimplemented {
+            throw CacheControlClientUnsupportedOperation.mediaDirectoryFolderBrowsing
+        } catch let error as RPCError where error.code == .resourceExhausted {
+            throw CacheControlClientBusy()
+        }
+    }
+
     public func checkHealth() async throws -> CacheHealthStatus {
         do {
             return try await withGRPCClient(
@@ -280,6 +312,10 @@ public final class GRPCCacheControlClient: CacheControlClient {
     }
 
     public func listBilibiliMovies(page: UInt32) async throws -> BilibiliMoviePage {
+        try await listBilibiliMovies(page: page, query: BilibiliMovieQuery())
+    }
+
+    public func listBilibiliMovies(page: UInt32, query: BilibiliMovieQuery) async throws -> BilibiliMoviePage {
         try Task.checkCancellation()
         do {
             let result = try await withGRPCClient(
@@ -291,10 +327,53 @@ public final class GRPCCacheControlClient: CacheControlClient {
                 let service = TvosNetPlayer_V1_TaskService.Client(wrapping: client)
                 var request = TvosNetPlayer_V1_ListBilibiliMoviesRequest()
                 request.page = page
+                request.area = query.area
+                request.genre = query.genre
+                request.releaseDate = query.releaseDate
+                switch query.order {
+                case .popular: request.order = .popular
+                case .recentlyUpdated: request.order = .recentlyUpdated
+                case .score: request.order = .score
+                case .releaseDate: request.order = .releaseDate
+                }
                 return try await service.listBilibiliMovies(request, options: callOptions)
             }
             try Task.checkCancellation()
             return BilibiliMoviePage(result)
+        } catch {
+            if Task.isCancelled || error is CancellationError { throw CancellationError() }
+            if let rpcError = error as? RPCError {
+                switch rpcError.code {
+                case .unimplemented: throw CacheControlClientUnsupportedOperation.bilibiliPgcBrowse
+                case .dataLoss: throw BilibiliMovieCatalogError.invalidPage
+                case .unavailable, .deadlineExceeded: throw BilibiliMovieCatalogError.unavailable
+                default: break
+                }
+            }
+            throw error
+        }
+    }
+
+    public func getBilibiliMovieFilters() async throws -> BilibiliMovieFilters {
+        try Task.checkCancellation()
+        do {
+            let result = try await withGRPCClient(
+                transport: .http2NIOTS(
+                    target: endpoint.grpcTarget,
+                    transportSecurity: endpoint.grpcTransportSecurity
+                )
+            ) { client in
+                try await TvosNetPlayer_V1_TaskService.Client(wrapping: client).getBilibiliMovieFilters(
+                    TvosNetPlayer_V1_GetBilibiliMovieFiltersRequest(),
+                    options: callOptions
+                )
+            }
+            try Task.checkCancellation()
+            return BilibiliMovieFilters(
+                areas: result.areas.map { .init(value: $0.value, label: $0.label) },
+                genres: result.genres.map { .init(value: $0.value, label: $0.label) },
+                releaseDates: result.releaseDates.map { .init(value: $0.value, label: $0.label) }
+            )
         } catch {
             if Task.isCancelled || error is CancellationError { throw CancellationError() }
             if let rpcError = error as? RPCError, rpcError.code == .unimplemented {
@@ -1319,7 +1398,12 @@ extension CacheServerSummary {
 
 extension BilibiliPgcTitle {
     init(_ proto: TvosNetPlayer_V1_BilibiliPgcTitle) {
-        self.init(seasonID: proto.seasonID, title: proto.title, subtitle: proto.subtitle)
+        self.init(
+            seasonID: proto.seasonID,
+            title: proto.title,
+            subtitle: proto.subtitle,
+            episodeID: proto.episodeID == 0 ? nil : proto.episodeID
+        )
     }
 }
 

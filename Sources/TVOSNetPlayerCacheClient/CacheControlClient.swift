@@ -22,10 +22,17 @@ public protocol CacheControlClient: Sendable {
     func updateMediaDirectorySettings(
         _ request: UpdateMediaDirectorySettingsRequest
     ) async throws -> MediaDirectorySettingsSnapshot
+    func listMediaDirectoryChildren(
+        path: String,
+        afterName: String?,
+        pageSize: Int
+    ) async throws -> MediaDirectoryChildrenPage
     func checkHealth() async throws -> CacheHealthStatus
     func getBilibiliCredentialStatus() async throws -> BilibiliCredentialStatus
     func getBilibiliAnimeTimetable() async throws -> [BilibiliAnimeTimetableDay]
     func listBilibiliMovies(page: UInt32) async throws -> BilibiliMoviePage
+    func listBilibiliMovies(page: UInt32, query: BilibiliMovieQuery) async throws -> BilibiliMoviePage
+    func getBilibiliMovieFilters() async throws -> BilibiliMovieFilters
     func listBilibiliCredentialProfiles() async throws -> BilibiliCredentialProfilesSummary
     func startBilibiliLoginSession(
         profileID: String,
@@ -173,6 +180,11 @@ public struct CacheControlClientUnsupportedOperation: Error, Equatable, Sendable
         message: "Media directory settings are not supported by this cache server."
     )
 
+    public static let mediaDirectoryFolderBrowsing = CacheControlClientUnsupportedOperation(
+        code: "media_directory_folder_browsing",
+        message: "Folder browsing is not supported by this cache server."
+    )
+
     public static let bilibiliPgcBrowse = CacheControlClientUnsupportedOperation(
         code: "bilibili_pgc_browse",
         message: "Bilibili PGC browsing is not supported by this cache server."
@@ -203,6 +215,17 @@ public extension CacheControlClient {
         throw CacheControlClientUnsupportedOperation.bilibiliPgcBrowse
     }
 
+    func listBilibiliMovies(page: UInt32, query: BilibiliMovieQuery) async throws -> BilibiliMoviePage {
+        guard query == BilibiliMovieQuery() else {
+            throw CacheControlClientUnsupportedOperation.bilibiliPgcBrowse
+        }
+        return try await listBilibiliMovies(page: page)
+    }
+
+    func getBilibiliMovieFilters() async throws -> BilibiliMovieFilters {
+        throw CacheControlClientUnsupportedOperation.bilibiliPgcBrowse
+    }
+
     func getResolverSettings() async throws -> ResolverSettingsSnapshot {
         throw CacheControlClientUnsupportedFeature.resolverSettings
     }
@@ -219,6 +242,14 @@ public extension CacheControlClient {
         _ request: UpdateMediaDirectorySettingsRequest
     ) async throws -> MediaDirectorySettingsSnapshot {
         throw CacheControlClientUnsupportedOperation.mediaDirectorySettings
+    }
+
+    func listMediaDirectoryChildren(
+        path: String,
+        afterName: String? = nil,
+        pageSize: Int = 100
+    ) async throws -> MediaDirectoryChildrenPage {
+        throw CacheControlClientUnsupportedOperation.mediaDirectoryFolderBrowsing
     }
 
     func checkHealth() async throws -> CacheHealthStatus {

@@ -105,6 +105,35 @@ public struct BilibiliTaskResultSummary: Equatable, Sendable {
     }
 }
 
+public struct BilibiliPgcPlaybackTarget: Equatable, Sendable {
+    public let taskID: String
+    public let candidateSelectionID: String
+
+    public init(taskID: String, candidateSelectionID: String) {
+        self.taskID = taskID
+        self.candidateSelectionID = candidateSelectionID
+    }
+}
+
+public struct BilibiliPgcEpisodeLookup: Equatable, Sendable {
+    public let candidate: BilibiliResolvedCandidate?
+    public let isComplete: Bool
+    public let isSnapshotTruncated: Bool
+    public let message: String?
+
+    public init(
+        candidate: BilibiliResolvedCandidate?,
+        isComplete: Bool,
+        isSnapshotTruncated: Bool,
+        message: String? = nil
+    ) {
+        self.candidate = candidate
+        self.isComplete = isComplete
+        self.isSnapshotTruncated = isSnapshotTruncated
+        self.message = message
+    }
+}
+
 public enum BilibiliCandidateSelectionMode: String, CaseIterable, Identifiable, Sendable {
     case single
     case multiple
@@ -804,7 +833,19 @@ public final class BilibiliTaskViewModel: ObservableObject {
     }
 
     public var canPreparePgcSeason: Bool {
-        !isSubmitting && !isResolving && !isCancelling && !isRestoringTask && currentTask == nil
+        !isSubmitting && !isResolving && !isCancelling && !isRestoringTask && currentTaskAllowsPgcReplacement
+    }
+
+    public var resolvedCandidateTotalSize: UInt64 {
+        resolutionTotalSize
+    }
+
+    public var currentTaskIsTerminal: Bool {
+        currentTask?.isTerminalBilibiliTaskState ?? false
+    }
+
+    public func publishedPgcEpisodeNumber(for candidate: BilibiliResolvedCandidate) -> Int? {
+        Self.explicitEpisodeNumber(for: candidate)
     }
 
     public var canClearCandidateSelection: Bool {
@@ -2470,11 +2511,6 @@ public final class BilibiliTaskViewModel: ObservableObject {
             return false
         }
 
-        let source = "https://www.bilibili.com/bangumi/play/ss\(seasonID)"
-        sourceText = source
-        submissionMode = .playback
-        retryIntent = nil
-
         guard let endpoint = CacheServerEndpoint.normalized(from: serverAddressText) else {
             operationSequence += 1
             stopWatching()
@@ -2491,12 +2527,320 @@ public final class BilibiliTaskViewModel: ObservableObject {
             return false
         }
 
+        if currentTask != nil {
+            clearTaskState(
+                forgetSavedRecord: false,
+                statusMessage: "Preparing the selected PGC season...",
+                resumptionMessage: nil
+            )
+        }
+        let source = "https://www.bilibili.com/bangumi/play/ss\(seasonID)"
+        sourceText = source
+        submissionMode = .playback
+        retryIntent = nil
+
         return await resolveInputWithoutSubmitting(
             source: source,
             endpoint: endpoint,
             options: currentResolutionOptions,
             requiresExplicitCandidateSelection: true
         )
+    }
+
+    @discardableResult
+    public func playPgcEpisode(episodeID: UInt64, serverAddressText: String) async -> BilibiliPgcPlaybackTarget? {
+        guard canPreparePgcSeason else {
+            errorMessage = "Finish the current Bilibili operation before selecting a PGC episode."
+            return nil
+        }
+        guard episodeID > 0 else {
+            errorMessage = "The selected Bilibili episode ID is invalid."
+            return nil
+        }
+        guard let endpoint = CacheServerEndpoint.normalized(from: serverAddressText) else {
+            errorMessage = Self.cacheServerAddressGuidance
+            statusMessage = "Cache server address is invalid."
+            return nil
+        }
+
+        if currentTask != nil {
+            clearTaskState(
+                forgetSavedRecord: false,
+                statusMessage: "Preparing the published PGC episode...",
+                resumptionMessage: nil
+            )
+        }
+
+        let source = "https://www.bilibili.com/bangumi/play/ep\(episodeID)"
+        sourceText = source
+        submissionMode = .playback
+        retryIntent = nil
+        let didResolve = await resolveInputWithoutSubmitting(
+            source: source,
+            endpoint: endpoint,
+            options: currentResolutionOptions,
+            requiresExplicitCandidateSelection: true
+        )
+        guard didResolve else { return nil }
+
+        guard resolutionTotalSize == 1, resolvedCandidates.count == 1,
+            let candidate = resolvedCandidates.first
+        else {
+            if resolutionTotalSize == 0 {
+                errorMessage = "The published episode did not resolve to a playable item."
+                statusMessage = "No selectable Bilibili item was found."
+            }
+            return nil
+        }
+
+        guard candidate.sourceKind == "season_episode", candidate.contentID == String(episodeID) else {
+            errorMessage = "The cache server resolved a different episode than the published timetable entry."
+            statusMessage = "Published episode identity did not match."
+            return nil
+        }
+
+        return await playResolvedPgcCandidate(candidate, serverAddressText: endpoint.displayAddress)
+    }
+
+    public func canPlayResolvedPgcCandidate(_ candidate: BilibiliResolvedCandidate) -> Bool {
+        guard isCurrentPgcEpisodeSnapshot,
+            !isSubmitting,
+            !isResolving,
+            !isCancelling,
+            !isRestoringTask,
+            candidate.selectionID.nilIfEmpty != nil,
+            resolvedCandidates.contains(where: { $0.selectionID == candidate.selectionID })
+        else {
+            return false
+        }
+
+        return currentTaskAllowsPgcReplacement
+    }
+
+    @discardableResult
+    public func playResolvedPgcCandidate(
+        _ candidate: BilibiliResolvedCandidate,
+        serverAddressText: String
+    ) async -> BilibiliPgcPlaybackTarget? {
+        guard canPlayResolvedPgcCandidate(candidate),
+            let session = resolutionSession,
+            let endpoint = activeEndpoint,
+            CacheServerEndpoint.normalized(from: serverAddressText) == endpoint
+        else {
+            return nil
+        }
+
+        let playbackSpec: BilibiliPlaybackSpec
+        do {
+            playbackSpec = try Self.playbackSpec(from: currentResolutionOptions)
+        } catch {
+            errorMessage = Self.userFacingMessage(for: error)
+            statusMessage = "Bilibili preferences are invalid."
+            return nil
+        }
+
+        let preservePgcSnapshot = isCurrentPgcEpisodeSnapshot
+        candidatePageSequence += 1
+        isLoadingMoreCandidates = false
+        candidateAutoAttemptedPageTokens = []
+        let sequence = operationSequence
+        await createTaskV2(
+            sessionID: session.id,
+            selection: .single(candidateToken: candidate.selectionID),
+            execution: .playback(playbackSpec),
+            endpoint: endpoint,
+            sequence: sequence,
+            client: clientFactory(endpoint),
+            isPlayback: true
+        )
+
+        guard sequence == operationSequence,
+            let task = currentTask,
+            !isSubmitting
+        else {
+            return nil
+        }
+        if preservePgcSnapshot {
+            requiresExplicitCandidateSelection = true
+        }
+        return BilibiliPgcPlaybackTarget(taskID: task.id, candidateSelectionID: candidate.selectionID)
+    }
+
+    public func resolvedPgcEpisode(
+        number: Int,
+        serverAddressText: String
+    ) async -> BilibiliPgcEpisodeLookup {
+        guard number > 0, isCurrentPgcEpisodeSnapshot else {
+            return BilibiliPgcEpisodeLookup(
+                candidate: nil,
+                isComplete: false,
+                isSnapshotTruncated: isResolvedCandidateWindowTruncated,
+                message: "The current episode snapshot is no longer available."
+            )
+        }
+        return await loadPgcEpisodeCandidates(serverAddressText: serverAddressText, episodeNumber: number)
+    }
+
+    public func latestResolvedPgcEpisode(serverAddressText: String) async -> BilibiliPgcEpisodeLookup {
+        guard isCurrentPgcEpisodeSnapshot else {
+            return BilibiliPgcEpisodeLookup(
+                candidate: nil,
+                isComplete: false,
+                isSnapshotTruncated: isResolvedCandidateWindowTruncated,
+                message: "The current episode snapshot is no longer available."
+            )
+        }
+        return await loadPgcEpisodeCandidates(serverAddressText: serverAddressText, episodeNumber: nil)
+    }
+
+    private var isCurrentPgcEpisodeSnapshot: Bool {
+        requiresExplicitCandidateSelection
+            && submissionMode == .playback
+            && resolutionSession != nil
+            && resolvedInputMatchesSource
+    }
+
+    private var currentTaskAllowsPgcReplacement: Bool {
+        guard let currentTask else { return true }
+        return currentTask.isTerminalBilibiliTaskState
+            || (currentTask.isProgressivePlayback && currentTask.playableBilibiliURL != nil)
+    }
+
+    private func loadPgcEpisodeCandidates(
+        serverAddressText: String,
+        episodeNumber: Int?
+    ) async -> BilibiliPgcEpisodeLookup {
+        guard isCurrentPgcEpisodeSnapshot, let sessionID = resolutionSession?.id else {
+            return BilibiliPgcEpisodeLookup(
+                candidate: nil,
+                isComplete: false,
+                isSnapshotTruncated: isResolvedCandidateWindowTruncated,
+                message: "The current episode snapshot is no longer available."
+            )
+        }
+
+        let snapshotTruncated = resolutionSession?.candidatesTruncated ?? false
+        if let episodeNumber,
+            let candidate = resolvedCandidates.first(where: { Self.explicitEpisodeNumber(for: $0) == episodeNumber })
+        {
+            return BilibiliPgcEpisodeLookup(
+                candidate: candidate,
+                isComplete: true,
+                isSnapshotTruncated: snapshotTruncated
+            )
+        }
+
+        var latestMatch = latestEpisodeCandidate(in: resolvedCandidates)
+        var pageLoads = 0
+        let maximumPageLoads = 200
+        while hasMoreResolvedCandidates {
+            guard !Task.isCancelled, !isLoadingMoreCandidates, pageLoads < maximumPageLoads else {
+                return BilibiliPgcEpisodeLookup(
+                    candidate: latestMatch,
+                    isComplete: false,
+                    isSnapshotTruncated: snapshotTruncated,
+                    message: pageLoads >= maximumPageLoads
+                        ? "The episode list exceeded the browser's bounded page limit."
+                        : "Episode loading was interrupted before the requested item was found."
+                )
+            }
+
+            let pageToken = resolutionPageToken
+            let previousCount = resolvedCandidates.count
+            await loadMoreResolvedCandidates(serverAddressText: serverAddressText)
+            guard isCurrentPgcEpisodeSnapshot,
+                resolutionSession?.id == sessionID,
+                !Task.isCancelled
+            else {
+                return BilibiliPgcEpisodeLookup(
+                    candidate: latestMatch,
+                    isComplete: false,
+                    isSnapshotTruncated: snapshotTruncated,
+                    message: "Episode loading was interrupted before the requested item was found."
+                )
+            }
+            guard errorMessage == nil else {
+                return BilibiliPgcEpisodeLookup(
+                    candidate: latestMatch,
+                    isComplete: false,
+                    isSnapshotTruncated: snapshotTruncated,
+                    message: errorMessage
+                )
+            }
+            guard resolutionPageToken != pageToken, resolvedCandidates.count > previousCount else {
+                return BilibiliPgcEpisodeLookup(
+                    candidate: latestMatch,
+                    isComplete: false,
+                    isSnapshotTruncated: snapshotTruncated,
+                    message: "The cache server did not advance the episode snapshot."
+                )
+            }
+            pageLoads += 1
+            let newCandidates = Array(resolvedCandidates.dropFirst(previousCount))
+            latestMatch = latestEpisodeCandidate(in: resolvedCandidates)
+            if let episodeNumber,
+                let match = newCandidates.first(where: { Self.explicitEpisodeNumber(for: $0) == episodeNumber })
+            {
+                return BilibiliPgcEpisodeLookup(
+                    candidate: match,
+                    isComplete: true,
+                    isSnapshotTruncated: snapshotTruncated
+                )
+            }
+        }
+
+        if let episodeNumber,
+            latestMatch.map({ Self.explicitEpisodeNumber(for: $0) == episodeNumber }) != true
+        {
+            latestMatch = resolvedCandidates.first(where: { Self.explicitEpisodeNumber(for: $0) == episodeNumber })
+        }
+        return BilibiliPgcEpisodeLookup(
+            candidate: episodeNumber == nil ? latestEpisodeCandidate(in: resolvedCandidates) : latestMatch,
+            isComplete: true,
+            isSnapshotTruncated: snapshotTruncated,
+            message: snapshotTruncated
+                ? "The cache server limited the episode snapshot; later episodes may be outside this result."
+                : nil
+        )
+    }
+
+    private func latestEpisodeCandidate(in candidates: [BilibiliResolvedCandidate]) -> BilibiliResolvedCandidate? {
+        let numbered = candidates.compactMap { candidate in
+            Self.explicitEpisodeNumber(for: candidate).map { ($0, candidate) }
+        }
+        return numbered.max(by: { $0.0 < $1.0 })?.1 ?? candidates.last
+    }
+
+    private static func explicitEpisodeNumber(for candidate: BilibiliResolvedCandidate) -> Int? {
+        let metadata = "\(candidate.title) \(candidate.subtitle)".trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalized = metadata.lowercased()
+        let tokens = normalized.split { !$0.isLetter && !$0.isNumber }
+        guard !tokens.contains("sp"),
+            !["ova", "oad", "special", "番外", "特别篇", "特別編", "外传", "外傳", "总集篇", "總集篇"]
+                .contains(where: { normalized.contains($0) })
+        else {
+            return nil
+        }
+
+        let patterns = [
+            #"(?i)^\s*(?:episode|ep\.?|e)\s*(?:#\s*)?0*(\d+)\b"#,
+            #"^\s*第\s*0*(\d+)\s*(?:话|集|話|回)"#,
+            #"^\s*#?\s*0*(\d+)\s*(?:$|[.:：-])"#,
+        ]
+        for pattern in patterns {
+            guard let expression = try? NSRegularExpression(pattern: pattern),
+                let match = expression.firstMatch(
+                    in: metadata,
+                    range: NSRange(metadata.startIndex..., in: metadata)
+                ),
+                let numberRange = Range(match.range(at: 1), in: metadata),
+                let number = Int(metadata[numberRange]), number > 0
+            else {
+                continue
+            }
+            return number
+        }
+        return nil
     }
 
     public func invalidatePgcResolution() {

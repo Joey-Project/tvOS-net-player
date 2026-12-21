@@ -7,7 +7,7 @@
 - 手动 URL v0 工作流：保存上次播放地址，支持停止、清空和输入校验。
 - LAN cache client v0：输入 Mac mini cache server 地址，刷新 gRPC library 首屏预览，选择可播放 variant，并把 HTTP/HLS playback source 交给 `AVPlayer`。
 - LAN cache server MVP：用 gRPC 提供控制面，用 HTTP Range endpoint 提供 `AVPlayer` 可播放媒体 URL，并包含可落盘恢复的 Bilibili task worker 和 BBDown Rust adapter。
-- Bilibili PGC 浏览：tvOS 和 macOS 在连接支持此能力的 LAN server 后，可用原生列表浏览番剧更新表和分页电影索引。点选条目会进入现有 V2 选集，不会自动播放。首版不含纪录片。
+- Bilibili PGC 浏览：tvOS 和 macOS 可通过 LAN server 浏览番剧更新表和分页电影索引。Apple TV 上可直接播放带有已发布集 ID 的更新条目，或从原生选集页选择一集开始播放。选集支持首集、最新、倒序和按集号定位。多选与范围选择仍在通用批量任务中。电影页支持地区、类型、年份与排序筛选；不包含纪录片或站内 PGC 标题搜索。
 - Apple TV 首页有番剧更新表、电影、缓存和设置四个标签页。连接服务器和输入手动播放地址都在设置中。开始播放后默认进入原生全屏，按遥控器的返回键（旧款为 Menu）回到原来的标签页。
 - Swift package tests：覆盖 core URL 规范化和 cache client model/pagination 行为，不依赖本机 tvOS simulator runtime。
 - GitHub Actions CI：pre-commit checks、tvOS simulator build、macOS app build、LAN cache server build、tvOS/macOS XCTest targets、core tests、cache server integration tests，以及独立的原生弱网/ABR/转码验收。
@@ -303,7 +303,7 @@ Optionally bind through a trusted LAN interface name with `--Cache:LanListenInte
 
 如果用 `launchd` 启动，在服务端 `ProgramArguments` 中将每个选项和对应的绝对路径分别作为一个字符串。SMB/NAS 先挂载到 Mac mini，确保服务进程有读取权限，然后重启服务，在电视上点 **Refresh**。Apple TV 不直接连接 SMB。媒体目录不要和可写缓存或其他已添加的媒体目录互相包含。
 
-也可添加 `--Cache:LanMediaBrowseRoot "/Volumes/Home NAS"`，允许可信 LAN 上的客户端在 **Media Folders** 里添加或移除这个父目录下的媒体目录。可重复指定父目录；不配置时不开放远端设置。设置存于服务端，不需要每台电视分别添加。这个入口不鉴别 LAN 用户，任何能访问该 gRPC 接口的 LAN 客户端都可以修改，**不要通过公开的反向代理暴露设置 RPC**。启动参数直接指定的媒体目录仍由 Mac mini 管理。
+也可添加 `--Cache:LanMediaBrowseRoot "/Volumes/Home NAS"`，允许可信 LAN 上的客户端在 **Media Folders** 里添加或移除这个父目录下的媒体目录。Apple TV 上打开 **Cache → Add Media Folder**，用遥控器选择授权根目录及其子目录，添加并保存后会刷新媒体列表。老版本服务端仍可在支持编辑时手动输入服务端上的绝对路径。可重复指定父目录；不配置时不开放远端设置。设置存于服务端，不需要每台电视分别添加。这个入口不鉴别 LAN 用户，任何能访问该 gRPC 接口的 LAN 客户端都可以修改，**不要通过公开的反向代理暴露设置 RPC**。启动参数直接指定的媒体目录仍由 Mac mini 管理；新增目录内的原始媒体文件保持只读。
 
 额外目录按后缀列出常见音视频文件，例如 `.mp4`、`.mov`、`.mkv`、`.webm`、`.avi`、`.ts`、`.ts2`、`.m2ts`、`.mp3`、`.m4a`、`.wav`、`.flac` 和 `.opus`。后缀不区分大小写；显式设置 `Cache:AllowedExtensions` 可以缩小这个范围，不能把字幕或播放列表纳入只读目录。不检查文件内容、不跟随目录内的软链接。
 

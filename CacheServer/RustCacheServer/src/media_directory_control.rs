@@ -1,4 +1,5 @@
 use std::{
+    io,
     net::{IpAddr, SocketAddr},
     path::PathBuf,
     sync::Arc,
@@ -11,19 +12,23 @@ use tonic::Status;
 
 use crate::{
     generated::tvos_net_player::v1::{
+        ListMediaDirectoryChildrenRequest, ListMediaDirectoryChildrenResponse, MediaDirectoryChild,
         MediaDirectorySettingsSnapshot, UpdateMediaDirectorySettingsRequest,
     },
+    media_directory_browser,
     media_directory_settings::{MediaDirectorySettingsError, MediaDirectorySettingsStore},
 };
 
 const MAX_REQUEST_BYTES: usize = 64 * 1024;
 const ADMISSION_TIMEOUT: Duration = Duration::from_secs(1);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+const BROWSE_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Clone)]
 pub(crate) struct MediaDirectoryControl {
     store: Arc<MediaDirectorySettingsStore>,
     writer: Arc<Semaphore>,
+    browser: Arc<Semaphore>,
 }
 
 impl MediaDirectoryControl {
@@ -31,6 +36,7 @@ impl MediaDirectoryControl {
         Self {
             store: Arc::new(store),
             writer: Arc::new(Semaphore::new(1)),
+            browser: Arc::new(Semaphore::new(2)),
         }
     }
 
@@ -44,6 +50,51 @@ impl MediaDirectoryControl {
 
     pub(crate) fn directories(&self) -> Vec<PathBuf> {
         self.store.snapshot().directories
+    }
+
+    pub(crate) async fn list_children(
+        &self,
+        remote: Option<SocketAddr>,
+        request: ListMediaDirectoryChildrenRequest,
+    ) -> Result<ListMediaDirectoryChildrenResponse, Status> {
+        require_lan_peer(remote)?;
+        if request.encoded_len() > MAX_REQUEST_BYTES {
+            return Err(Status::invalid_argument(
+                "Media directory browse request exceeds the size limit.",
+            ));
+        }
+        let permit = timeout(ADMISSION_TIMEOUT, Arc::clone(&self.browser).acquire_owned())
+            .await
+            .map_err(|_| Status::resource_exhausted("Media directory browsing is busy."))?
+            .map_err(|_| Status::unavailable("Media directory browsing is unavailable."))?;
+        let allowed_bases = self.store.allowed_base_dirs().to_vec();
+        let result = timeout(
+            BROWSE_TIMEOUT,
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                media_directory_browser::list_immediate_directories(
+                    &allowed_bases,
+                    &request.path,
+                    &request.after_name,
+                    request.page_size,
+                )
+            }),
+        )
+        .await
+        .map_err(|_| Status::deadline_exceeded("Folder listing timed out. Try a smaller folder."))?
+        .map_err(|_| Status::unavailable("Media directory browsing is unavailable."))?
+        .map_err(map_browse_error)?;
+        let (children, next_after_name) = result;
+        Ok(ListMediaDirectoryChildrenResponse {
+            directories: children
+                .into_iter()
+                .map(|child| MediaDirectoryChild {
+                    name: child.name,
+                    path: child.path.to_string_lossy().into_owned(),
+                })
+                .collect(),
+            next_after_name: next_after_name.unwrap_or_default(),
+        })
     }
 
     pub(crate) async fn update(
@@ -109,6 +160,24 @@ impl MediaDirectoryControl {
                 .map(|path| path.to_string_lossy().into_owned())
                 .collect(),
         }
+    }
+}
+
+fn map_browse_error(error: io::Error) -> Status {
+    match error.kind() {
+        io::ErrorKind::InvalidInput => Status::invalid_argument(
+            "Choose a real folder at or beneath an allowed media location.",
+        ),
+        io::ErrorKind::NotFound => {
+            Status::failed_precondition("The selected folder is unavailable.")
+        }
+        io::ErrorKind::PermissionDenied => {
+            Status::permission_denied("The selected folder cannot be read.")
+        }
+        io::ErrorKind::InvalidData => {
+            Status::resource_exhausted("The folder is too large to browse in one request.")
+        }
+        _ => Status::unavailable("The selected folder could not be browsed."),
     }
 }
 

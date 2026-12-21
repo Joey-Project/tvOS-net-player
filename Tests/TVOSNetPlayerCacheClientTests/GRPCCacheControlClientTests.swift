@@ -111,6 +111,7 @@ final class GRPCCacheControlClientTests: XCTestCase {
         title.seasonID = 9_876_543_210
         title.title = "Series"
         title.subtitle = "Season subtitle"
+        title.episodeID = 8_765_432_109
         var day = TvosNetPlayer_V1_BilibiliAnimeTimetableDay()
         day.date = "2026-05-31"
         day.dateTs = -123
@@ -124,13 +125,22 @@ final class GRPCCacheControlClientTests: XCTestCase {
                 date: "2026-05-31",
                 dateTimestamp: -123,
                 isToday: true,
-                titles: [BilibiliPgcTitle(seasonID: 9_876_543_210, title: "Series", subtitle: "Season subtitle")]
+                titles: [
+                    BilibiliPgcTitle(
+                        seasonID: 9_876_543_210,
+                        title: "Series",
+                        subtitle: "Season subtitle",
+                        episodeID: 8_765_432_109
+                    )
+                ]
             ))
 
         var moviePage = TvosNetPlayer_V1_BilibiliMoviePage()
+        title.episodeID = 0
         moviePage.titles = [title]
         moviePage.nextPage = 0
         XCTAssertNil(BilibiliMoviePage(moviePage).nextPage)
+        XCTAssertNil(BilibiliMoviePage(moviePage).titles.first?.episodeID)
         moviePage.nextPage = 3
         XCTAssertEqual(BilibiliMoviePage(moviePage).nextPage, 3)
     }

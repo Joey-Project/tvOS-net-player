@@ -58,6 +58,97 @@ final class BilibiliPgcBrowseViewModelTests: XCTestCase {
         XCTAssertFalse(model.hasMoreMovies)
     }
 
+    func testLoadMoviesUsingEndpointBootstrapsWithoutEndpointObserver() async throws {
+        let endpoint = try XCTUnwrap(CacheServerEndpoint.normalized(from: "cache.local"))
+        let page = BilibiliMoviePage(titles: [.init(seasonID: 1, title: "Movie", subtitle: "")], nextPage: nil)
+        let client = FakePgcBrowseClient(moviePages: [1: [.success(page)]])
+        let model = BilibiliPgcBrowseViewModel(clientFactory: { _ in client })
+
+        await model.loadMovies(using: endpoint)
+
+        XCTAssertEqual(model.movieTitles.map(\.seasonID), [1])
+        XCTAssertTrue(model.hasLoadedFirstMoviePage)
+        let requests = await client.movieRequestsSnapshot()
+        XCTAssertEqual(requests.map { $0.page }, [1])
+    }
+
+    func testEmptyFirstMoviePageIsLoadedAndFailedFirstPageCanRetry() async throws {
+        let endpoint = try XCTUnwrap(CacheServerEndpoint.normalized(from: "cache.local"))
+        let emptyClient = FakePgcBrowseClient(moviePages: [1: [.success(.init(titles: [], nextPage: nil))]])
+        let emptyModel = BilibiliPgcBrowseViewModel(clientFactory: { _ in emptyClient })
+        await emptyModel.loadMovies(using: endpoint)
+        XCTAssertTrue(emptyModel.hasLoadedFirstMoviePage)
+        XCTAssertFalse(emptyModel.canRetryMovies)
+        XCTAssertNil(emptyModel.movieErrorMessage)
+
+        let retryClient = FakePgcBrowseClient(moviePages: [
+            1: [
+                .failure(FakePgcBrowseError.pageFailed),
+                .success(
+                    .init(
+                        titles: [.init(seasonID: 2, title: "Recovered", subtitle: "")], nextPage: nil
+                    )),
+            ]
+        ])
+        let retryModel = BilibiliPgcBrowseViewModel(clientFactory: { _ in retryClient })
+        await retryModel.loadMovies(using: endpoint)
+        XCTAssertFalse(retryModel.hasLoadedFirstMoviePage)
+        XCTAssertTrue(retryModel.canRetryMovies)
+        await retryModel.loadMovies()
+        XCTAssertTrue(retryModel.hasLoadedFirstMoviePage)
+        XCTAssertEqual(retryModel.movieTitles.map(\.seasonID), [2])
+        let requests = await retryClient.movieRequestsSnapshot()
+        XCTAssertEqual(requests.map { $0.page }, [1, 1])
+    }
+
+    func testApplyingMovieQueryResetsPagesAndIgnoresStaleCompletion() async throws {
+        let endpoint = try XCTUnwrap(CacheServerEndpoint.normalized(from: "cache.local"))
+        let original = BilibiliMovieQuery()
+        let filtered = BilibiliMovieQuery(area: "jp", order: .score)
+        let client = FakePgcBrowseClient(
+            moviePages: [
+                1: [
+                    .success(.init(titles: [.init(seasonID: 3, title: "Stale", subtitle: "")], nextPage: 2)),
+                    .success(.init(titles: [.init(seasonID: 4, title: "Filtered", subtitle: "")], nextPage: 3)),
+                ]
+            ],
+            suspendedMovieQueries: ["2:\(original.area)"]
+        )
+        let model = BilibiliPgcBrowseViewModel(clientFactory: { _ in client })
+        await model.loadMovies(using: endpoint)
+        let staleRequest = Task { await model.loadMoreMovies() }
+        await client.waitForMoviePageRequest(2)
+        await model.loadMovieFilters()
+        await model.applyMovieQuery(filtered)
+        await client.releaseMovieQuery(area: "", page: 2)
+        await staleRequest.value
+
+        XCTAssertEqual(model.movieQuery, filtered)
+        XCTAssertEqual(model.movieTitles.map(\.seasonID), [4])
+        let requests = await client.movieRequestsSnapshot()
+        XCTAssertEqual(requests.map { $0.page }, [1, 2, 1])
+    }
+
+    func testMovieQueryIsPreservedAcrossPageRequests() async throws {
+        let endpoint = try XCTUnwrap(CacheServerEndpoint.normalized(from: "cache.local"))
+        let query = BilibiliMovieQuery(area: "jp", genre: "drama", order: .releaseDate)
+        let client = FakePgcBrowseClient(moviePages: [
+            1: [
+                .success(.init(titles: [.init(seasonID: 5, title: "Default", subtitle: "")], nextPage: 2)),
+                .success(.init(titles: [.init(seasonID: 7, title: "Filtered", subtitle: "")], nextPage: 2)),
+            ],
+            2: [.success(.init(titles: [.init(seasonID: 6, title: "Two", subtitle: "")], nextPage: nil))],
+        ])
+        let model = BilibiliPgcBrowseViewModel(clientFactory: { _ in client })
+        await model.loadMovies(using: endpoint)
+        await model.loadMovieFilters()
+        await model.applyMovieQuery(query)
+        await model.loadMoreMovies()
+
+        let requests = await client.movieRequestsSnapshot()
+        XCTAssertEqual(requests.map { $0.query }, [BilibiliMovieQuery(), query, query])
+    }
+
     func testMovieIndexLoadsNearEndAndDoesNotDuplicateInFlightPage() async throws {
         let firstPage = BilibiliMoviePage(
             titles: [.init(seasonID: 16, title: "First", subtitle: "")],
@@ -185,23 +276,28 @@ private actor FakePgcBrowseClient: CacheControlClient {
     private var moviePages: [UInt32: [Result<BilibiliMoviePage, FakePgcBrowseError>]]
     private let suspendedMoviePages: Set<UInt32>
     private let suspendAnimeResponse: Bool
+    private let suspendedMovieQueries: Set<String>
     private var animeRequestStarted = false
     private var animeStartWaiters: [CheckedContinuation<Void, Never>] = []
     private var animeResponseContinuation: CheckedContinuation<[BilibiliAnimeTimetableDay], Error>?
     private var moviePageRequests: [UInt32] = []
+    private var movieRequests: [(page: UInt32, query: BilibiliMovieQuery)] = []
     private var moviePageRequestWaiters: [UInt32: [CheckedContinuation<Void, Never>]] = [:]
     private var moviePageResponseContinuations: [UInt32: CheckedContinuation<BilibiliMoviePage, Error>] = [:]
+    private var movieQueryResponseContinuations: [String: CheckedContinuation<BilibiliMoviePage, Error>] = [:]
 
     init(
         animeDays: [BilibiliAnimeTimetableDay] = [],
         moviePages: [UInt32: [Result<BilibiliMoviePage, FakePgcBrowseError>]] = [:],
         suspendedMoviePages: Set<UInt32> = [],
-        suspendAnimeResponse: Bool = false
+        suspendAnimeResponse: Bool = false,
+        suspendedMovieQueries: Set<String> = []
     ) {
         self.animeDays = animeDays
         self.moviePages = moviePages
         self.suspendedMoviePages = suspendedMoviePages
         self.suspendAnimeResponse = suspendAnimeResponse
+        self.suspendedMovieQueries = suspendedMovieQueries
     }
 
     func getServerInfo() async throws -> CacheServerSummary {
@@ -220,7 +316,12 @@ private actor FakePgcBrowseClient: CacheControlClient {
     }
 
     func listBilibiliMovies(page: UInt32) async throws -> BilibiliMoviePage {
+        try await listBilibiliMovies(page: page, query: BilibiliMovieQuery())
+    }
+
+    func listBilibiliMovies(page: UInt32, query: BilibiliMovieQuery) async throws -> BilibiliMoviePage {
         moviePageRequests.append(page)
+        movieRequests.append((page, query))
         let waiters = moviePageRequestWaiters.removeValue(forKey: page) ?? []
         waiters.forEach { $0.resume() }
         if suspendedMoviePages.contains(page) {
@@ -228,7 +329,17 @@ private actor FakePgcBrowseClient: CacheControlClient {
                 moviePageResponseContinuations[page] = continuation
             }
         }
+        let suspensionKey = "\(page):\(query.area)"
+        if suspendedMovieQueries.contains(suspensionKey) {
+            return try await withCheckedThrowingContinuation { continuation in
+                movieQueryResponseContinuations[suspensionKey] = continuation
+            }
+        }
         return try takeMoviePageResponse(page)
+    }
+
+    func getBilibiliMovieFilters() async throws -> BilibiliMovieFilters {
+        BilibiliMovieFilters(areas: [.init(value: "jp", label: "Japan")], genres: [], releaseDates: [])
     }
 
     private func takeMoviePageResponse(_ page: UInt32) throws -> BilibiliMoviePage {
@@ -305,5 +416,18 @@ private actor FakePgcBrowseClient: CacheControlClient {
 
     func moviePageRequestsSnapshot() -> [UInt32] {
         moviePageRequests
+    }
+
+    func movieRequestsSnapshot() -> [(page: UInt32, query: BilibiliMovieQuery)] {
+        movieRequests
+    }
+
+    func releaseMovieQuery(area: String, page: UInt32) {
+        guard let continuation = movieQueryResponseContinuations.removeValue(forKey: "\(page):\(area)") else { return }
+        do {
+            continuation.resume(returning: try takeMoviePageResponse(page))
+        } catch {
+            continuation.resume(throwing: error)
+        }
     }
 }

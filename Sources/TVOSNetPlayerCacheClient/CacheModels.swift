@@ -287,6 +287,10 @@ public struct CacheServerSummary: Equatable, Sendable {
         capabilities.contains(CacheServerCapability.mediaDirectorySettings)
     }
 
+    public var supportsMediaDirectoryFolderBrowsing: Bool {
+        capabilities.contains(CacheServerCapability.mediaDirectoryFolderBrowsing)
+    }
+
     public var supportsHLSPlaybackReadiness: Bool {
         capabilities.contains(CacheServerCapability.hlsPlaybackReadiness)
     }
@@ -399,6 +403,28 @@ public struct MediaDirectorySettingsSnapshot: Equatable, Sendable {
     }
 }
 
+public struct MediaDirectoryChild: Equatable, Identifiable, Sendable {
+    public let name: String
+    public let path: String
+
+    public var id: String { path }
+
+    public init(name: String, path: String) {
+        self.name = name
+        self.path = path
+    }
+}
+
+public struct MediaDirectoryChildrenPage: Equatable, Sendable {
+    public let directories: [MediaDirectoryChild]
+    public let nextAfterName: String?
+
+    public init(directories: [MediaDirectoryChild], nextAfterName: String?) {
+        self.directories = directories
+        self.nextAfterName = nextAfterName
+    }
+}
+
 public struct UpdateMediaDirectorySettingsRequest: Equatable, Sendable {
     public let directories: [String]
     public let expectedRevision: UInt64
@@ -447,6 +473,7 @@ public enum CacheServerCapability {
     public static let taskOutputV2 = "taskOutputV2"
     public static let resolverSettingsWrite = "resolverSettingsWrite"
     public static let mediaDirectorySettings = "mediaDirectorySettings"
+    public static let mediaDirectoryFolderBrowsing = "mediaDirectoryFolderBrowsing"
     public static let bilibiliAccessKeyLogin = "bilibiliAccessKeyLogin"
     public static let bilibiliCredentialReadiness = "bilibiliCredentialReadiness"
     public static let hlsPlaybackReadiness = "hlsPlaybackReadiness"
@@ -460,11 +487,13 @@ public struct BilibiliPgcTitle: Equatable, Sendable {
     public let seasonID: UInt64
     public let title: String
     public let subtitle: String
+    public let episodeID: UInt64?
 
-    public init(seasonID: UInt64, title: String, subtitle: String) {
+    public init(seasonID: UInt64, title: String, subtitle: String, episodeID: UInt64? = nil) {
         self.seasonID = seasonID
         self.title = title
         self.subtitle = subtitle
+        self.episodeID = episodeID
     }
 }
 
@@ -482,6 +511,49 @@ public struct BilibiliAnimeTimetableDay: Equatable, Sendable {
     }
 }
 
+public struct BilibiliMovieQuery: Equatable, Sendable {
+    public enum Order: String, CaseIterable, Sendable {
+        case popular
+        case recentlyUpdated
+        case score
+        case releaseDate
+    }
+
+    public var area: String
+    public var genre: String
+    public var releaseDate: String
+    public var order: Order
+
+    public init(area: String = "", genre: String = "", releaseDate: String = "", order: Order = .popular) {
+        self.area = area
+        self.genre = genre
+        self.releaseDate = releaseDate
+        self.order = order
+    }
+}
+
+public struct BilibiliMovieFilters: Equatable, Sendable {
+    public struct Option: Equatable, Sendable {
+        public let value: String
+        public let label: String
+
+        public init(value: String, label: String) {
+            self.value = value
+            self.label = label
+        }
+    }
+
+    public let areas: [Option]
+    public let genres: [Option]
+    public let releaseDates: [Option]
+
+    public init(areas: [Option], genres: [Option], releaseDates: [Option]) {
+        self.areas = areas
+        self.genres = genres
+        self.releaseDates = releaseDates
+    }
+}
+
 public struct BilibiliMoviePage: Equatable, Sendable {
     public let titles: [BilibiliPgcTitle]
     public let nextPage: UInt32?
@@ -489,6 +561,18 @@ public struct BilibiliMoviePage: Equatable, Sendable {
     public init(titles: [BilibiliPgcTitle], nextPage: UInt32?) {
         self.titles = titles
         self.nextPage = nextPage
+    }
+}
+
+public enum BilibiliMovieCatalogError: LocalizedError {
+    case invalidPage
+    case unavailable
+
+    public var errorDescription: String? {
+        switch self {
+        case .invalidPage: "Bilibili returned an invalid movie page. Try again or change filters."
+        case .unavailable: "The Bilibili movie catalog is temporarily unavailable. Try again."
+        }
     }
 }
 

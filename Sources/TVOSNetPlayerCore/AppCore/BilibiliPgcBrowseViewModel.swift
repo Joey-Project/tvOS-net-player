@@ -14,6 +14,11 @@ public final class BilibiliPgcBrowseViewModel: ObservableObject {
     @Published public private(set) var movieErrorMessage: String?
     @Published public private(set) var isLoadingMovies = false
     @Published public private(set) var isLoadingMoreMovies = false
+    @Published public private(set) var hasLoadedFirstMoviePage = false
+    @Published public private(set) var movieQuery = BilibiliMovieQuery()
+    @Published public private(set) var movieFilters: BilibiliMovieFilters?
+    @Published public private(set) var movieFilterErrorMessage: String?
+    @Published public private(set) var isLoadingMovieFilters = false
 
     private let clientFactory: @Sendable (CacheServerEndpoint) -> any CacheControlClient
     private var supportedEndpoint: CacheServerEndpoint?
@@ -23,7 +28,7 @@ public final class BilibiliPgcBrowseViewModel: ObservableObject {
     private var requestedMoviePages: Set<UInt32> = []
     private var inFlightMoviePages: Set<UInt32> = []
     private var automaticMoviePageAttempts: Set<UInt32> = []
-    private var hasLoadedFirstMoviePage = false
+    private var movieOptionsRequestSequence = 0
 
     public init(
         clientFactory: @escaping @Sendable (CacheServerEndpoint) -> any CacheControlClient = {
@@ -63,10 +68,19 @@ public final class BilibiliPgcBrowseViewModel: ObservableObject {
 
         supportedEndpoint = endpoint
         animeRequestSequence += 1
-        movieRequestSequence += 1
+        movieOptionsRequestSequence += 1
         animeDays = []
         animeErrorMessage = nil
         isLoadingAnime = false
+        isLoadingMovieFilters = false
+        movieFilters = nil
+        movieFilterErrorMessage = nil
+        movieQuery = BilibiliMovieQuery()
+        resetMoviePages()
+    }
+
+    private func resetMoviePages() {
+        movieRequestSequence += 1
         movieTitles = []
         movieErrorMessage = nil
         isLoadingMovies = false
@@ -112,6 +126,41 @@ public final class BilibiliPgcBrowseViewModel: ObservableObject {
             return
         }
         await requestMoviePage(1, isInitialPage: true)
+    }
+
+    public func loadMovies(using endpoint: CacheServerEndpoint?) async {
+        guard !Task.isCancelled else { return }
+        useSupportedEndpoint(endpoint)
+        await loadMovies()
+    }
+
+    public func loadMovieFilters() async {
+        guard let endpoint = supportedEndpoint, movieFilters == nil, !isLoadingMovieFilters else { return }
+        let sequence = movieOptionsRequestSequence
+        isLoadingMovieFilters = true
+        movieFilterErrorMessage = nil
+        defer {
+            if sequence == movieOptionsRequestSequence {
+                isLoadingMovieFilters = false
+            }
+        }
+        do {
+            let filters = try await clientFactory(endpoint).getBilibiliMovieFilters()
+            guard sequence == movieOptionsRequestSequence, !Task.isCancelled else { return }
+            movieFilters = filters
+        } catch {
+            guard sequence == movieOptionsRequestSequence, !Task.isCancelled else { return }
+            movieFilterErrorMessage =
+                error is CacheControlClientUnsupportedOperation
+                ? "Movie filters require a newer cache server." : "Movie filters are unavailable. Try again."
+        }
+    }
+
+    public func applyMovieQuery(_ query: BilibiliMovieQuery) async {
+        guard query != movieQuery, movieFilters != nil else { return }
+        movieQuery = query
+        resetMoviePages()
+        await loadMovies()
     }
 
     public func loadMoreMovies() async {
@@ -163,7 +212,7 @@ public final class BilibiliPgcBrowseViewModel: ObservableObject {
         }
 
         do {
-            let result = try await clientFactory(endpoint).listBilibiliMovies(page: page)
+            let result = try await clientFactory(endpoint).listBilibiliMovies(page: page, query: movieQuery)
             guard isCurrentMovieRequest(requestSequence, endpoint: endpoint), !Task.isCancelled else {
                 return
             }

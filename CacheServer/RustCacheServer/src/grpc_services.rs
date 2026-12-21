@@ -75,15 +75,16 @@ use crate::{
         LibraryItem, LibrarySource, ListBilibiliCredentialProfilesRequest,
         ListBilibiliCredentialProfilesResponse, ListBilibiliMoviesRequest,
         ListBilibiliResolutionCandidatesRequest, ListCacheRootsRequest, ListCacheRootsResponse,
-        ListLibraryItemsRequest, ListLibraryItemsResponse, ListTaskResultsRequest,
-        ListTaskResultsResponse, MediaDirectorySettingsSnapshot, OpenHlsPlaybackContextRequest,
-        PageInfo, PlaybackProgressIntent as ProtoPlaybackProgressIntent, PlaybackProtocol,
-        PlaybackSource, ReportPlaybackProgressRequest, ReportPlaybackProgressResponse,
-        RescanLibraryRequest, RescanLibraryResponse, ResolveBilibiliInputRequest,
-        ResolverCustomEndpoint, ResolverEndpoint,
-        ResolverSettingsSnapshot as ProtoResolverSettingsSnapshot, ServerCapability, ServerInfo,
-        StartBilibiliLoginSessionRequest, StartBilibiliResolutionRequest, Task, TaskEvent,
-        TaskKind, TaskState, UpdateHlsPlaybackContextRequest, UpdateMediaDirectorySettingsRequest,
+        ListLibraryItemsRequest, ListLibraryItemsResponse, ListMediaDirectoryChildrenRequest,
+        ListMediaDirectoryChildrenResponse, ListTaskResultsRequest, ListTaskResultsResponse,
+        MediaDirectorySettingsSnapshot, OpenHlsPlaybackContextRequest, PageInfo,
+        PlaybackProgressIntent as ProtoPlaybackProgressIntent, PlaybackProtocol, PlaybackSource,
+        ReportPlaybackProgressRequest, ReportPlaybackProgressResponse, RescanLibraryRequest,
+        RescanLibraryResponse, ResolveBilibiliInputRequest, ResolverCustomEndpoint,
+        ResolverEndpoint, ResolverSettingsSnapshot as ProtoResolverSettingsSnapshot,
+        ServerCapability, ServerInfo, StartBilibiliLoginSessionRequest,
+        StartBilibiliResolutionRequest, Task, TaskEvent, TaskKind, TaskState,
+        UpdateHlsPlaybackContextRequest, UpdateMediaDirectorySettingsRequest,
         UpdateResolverSettingsRequest, WatchTasksRequest, cache_service_server::CacheService,
         library_service_server::LibraryService, server_service_server::ServerService,
         task_service_server::TaskService,
@@ -172,7 +173,13 @@ fn pgc_browse_status(error: PgcBrowseError) -> Status {
         PgcBrowseError::InvalidPage => {
             Status::invalid_argument("Movie catalog page must be between 0 and 1000.")
         }
-        PgcBrowseError::InvalidUpstreamPagination | PgcBrowseError::UpstreamUnavailable => {
+        PgcBrowseError::InvalidMovieFilter => {
+            Status::invalid_argument("Invalid movie catalog filter.")
+        }
+        PgcBrowseError::InvalidUpstreamPagination | PgcBrowseError::InvalidUpstreamMovieIndex => {
+            Status::data_loss("Bilibili returned an invalid movie page.")
+        }
+        PgcBrowseError::UpstreamUnavailable => {
             Status::unavailable("Bilibili public catalog is temporarily unavailable.")
         }
     }
@@ -288,6 +295,8 @@ impl ServerService for ServerGrpcService {
         {
             info.capabilities
                 .push(ServerCapability::MediaDirectorySettings.into());
+            info.capabilities
+                .push(ServerCapability::MediaDirectoryFolderBrowsing.into());
         }
 
         Ok(Response::new(info))
@@ -2016,7 +2025,20 @@ impl TaskService for TaskGrpcService {
         self.require_bilibili_resolution_v2()?;
         self.state
             .bilibili_pgc_browse
-            .movies(request.into_inner().page)
+            .movies(request.into_inner())
+            .await
+            .map(Response::new)
+            .map_err(pgc_browse_status)
+    }
+
+    async fn get_bilibili_movie_filters(
+        &self,
+        _request: Request<crate::generated::tvos_net_player::v1::GetBilibiliMovieFiltersRequest>,
+    ) -> Result<Response<crate::generated::tvos_net_player::v1::BilibiliMovieFilters>, Status> {
+        self.require_bilibili_resolution_v2()?;
+        self.state
+            .bilibili_pgc_browse
+            .movie_filters()
             .await
             .map(Response::new)
             .map_err(pgc_browse_status)
@@ -2698,6 +2720,20 @@ impl CacheService for CacheGrpcService {
         let remote = request.remote_addr();
         let snapshot = control.update(remote, request.into_inner()).await?;
         Ok(Response::new(snapshot))
+    }
+
+    async fn list_media_directory_children(
+        &self,
+        request: Request<ListMediaDirectoryChildrenRequest>,
+    ) -> Result<Response<ListMediaDirectoryChildrenResponse>, Status> {
+        let control = self
+            .state
+            .library
+            .media_directory_control()
+            .ok_or_else(|| Status::unavailable("Media directory browsing is not enabled."))?;
+        let remote = request.remote_addr();
+        let response = control.list_children(remote, request.into_inner()).await?;
+        Ok(Response::new(response))
     }
 
     async fn get_hls_cache_status(
@@ -7263,7 +7299,7 @@ mod tests {
             .expect_err("timetable must require resolution v2");
         assert_eq!(tonic::Code::FailedPrecondition, timetable_error.code());
         let movies_error = tasks
-            .list_bilibili_movies(Request::new(ListBilibiliMoviesRequest { page: 0 }))
+            .list_bilibili_movies(Request::new(ListBilibiliMoviesRequest::default()))
             .await
             .expect_err("movie browse must require resolution v2");
         assert_eq!(tonic::Code::FailedPrecondition, movies_error.code());

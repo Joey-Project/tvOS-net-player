@@ -26,6 +26,7 @@ mod hls_readiness;
 mod lan_listeners;
 pub mod library;
 pub mod media;
+mod media_directory_browser;
 mod media_directory_control;
 mod media_directory_settings;
 mod mp4_segments;

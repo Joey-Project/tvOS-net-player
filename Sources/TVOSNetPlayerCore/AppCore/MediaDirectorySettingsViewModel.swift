@@ -14,11 +14,19 @@ public final class MediaDirectorySettingsViewModel: ObservableObject {
     @Published public private(set) var isStale = false
     @Published public private(set) var errorMessage: String?
     @Published public private(set) var statusMessage: String?
+    @Published public private(set) var supportsFolderBrowsing = false
+    @Published public private(set) var browsedDirectoryPath: String?
+    @Published public private(set) var childDirectories: [MediaDirectoryChild] = []
+    @Published public private(set) var nextFolderPageAfterName: String?
+    @Published public private(set) var isLoadingFolderChildren = false
+    @Published public private(set) var didLoadFolderChildren = false
+    @Published public private(set) var folderBrowserErrorMessage: String?
 
     public let endpoint: CacheServerEndpoint
 
     private let client: any CacheControlClient
     private var loadRequestID = 0
+    private var folderRequestID = 0
 
     public init(endpoint: CacheServerEndpoint) {
         self.endpoint = endpoint
@@ -43,6 +51,26 @@ public final class MediaDirectorySettingsViewModel: ObservableObject {
         isAvailable && snapshot != nil && hasChanges && !isStale && !isLoading && !isSaving
     }
 
+    public var canAddBrowsedDirectory: Bool {
+        guard
+            isAvailable,
+            supportsFolderBrowsing,
+            let browsedDirectoryPath,
+            !isLoading,
+            !isSaving,
+            !isStale,
+            !isLoadingFolderChildren
+        else {
+            return false
+        }
+        return !directories.contains(browsedDirectoryPath)
+    }
+
+    public var canNavigateToParent: Bool {
+        guard let browsedDirectoryPath else { return false }
+        return Self.parentPath(of: browsedDirectoryPath, allowedBases: allowedBaseDirectories) != nil
+    }
+
     public func load() async {
         guard !isLoading, !isSaving else { return }
 
@@ -50,6 +78,14 @@ public final class MediaDirectorySettingsViewModel: ObservableObject {
         let requestID = loadRequestID
         isLoading = true
         isAvailable = false
+        folderRequestID += 1
+        supportsFolderBrowsing = false
+        browsedDirectoryPath = nil
+        childDirectories = []
+        nextFolderPageAfterName = nil
+        isLoadingFolderChildren = false
+        didLoadFolderChildren = false
+        folderBrowserErrorMessage = nil
         errorMessage = nil
         statusMessage = nil
 
@@ -72,8 +108,12 @@ public final class MediaDirectorySettingsViewModel: ObservableObject {
             snapshot = loaded
             directories = loaded.directories
             isAvailable = true
+            supportsFolderBrowsing = server.supportsMediaDirectoryFolderBrowsing
             isStale = false
             statusMessage = "Settings loaded."
+            if supportsFolderBrowsing, let root = loaded.allowedBaseDirectories.first {
+                await openFolder(root)
+            }
         } catch {
             guard requestID == loadRequestID else { return }
             errorMessage = Self.message(for: error)
@@ -82,6 +122,45 @@ public final class MediaDirectorySettingsViewModel: ObservableObject {
 
     public func reload() async {
         await load()
+    }
+
+    public func openFolder(_ path: String) async {
+        guard isAvailable, supportsFolderBrowsing, !isLoadingFolderChildren else { return }
+        guard Self.isCanonicalAllowedPath(path, allowedBases: allowedBaseDirectories) else {
+            folderBrowserErrorMessage = "Choose a folder at or beneath an authorized location."
+            return
+        }
+        browsedDirectoryPath = path
+        childDirectories = []
+        nextFolderPageAfterName = nil
+        didLoadFolderChildren = false
+        await loadFolderChildren(path: path, afterName: nil, appending: false)
+    }
+
+    public func openParentFolder() async {
+        guard !isLoadingFolderChildren, let browsedDirectoryPath,
+            let parent = Self.parentPath(of: browsedDirectoryPath, allowedBases: allowedBaseDirectories)
+        else {
+            return
+        }
+        await openFolder(parent)
+    }
+
+    public func loadMoreFolderChildren() async {
+        guard
+            !isLoadingFolderChildren,
+            let browsedDirectoryPath,
+            let nextFolderPageAfterName
+        else {
+            return
+        }
+        await loadFolderChildren(path: browsedDirectoryPath, afterName: nextFolderPageAfterName, appending: true)
+    }
+
+    @discardableResult
+    public func addBrowsedDirectory() -> Bool {
+        guard let browsedDirectoryPath else { return false }
+        return addDirectory(browsedDirectoryPath)
     }
 
     @discardableResult
@@ -160,6 +239,84 @@ public final class MediaDirectorySettingsViewModel: ObservableObject {
 
     private func isAtOrBeneathAllowedBase(_ path: String) -> Bool {
         allowedBaseDirectories.contains { Self.isAtOrBeneath(path, base: $0) }
+    }
+
+    private func loadFolderChildren(path: String, afterName: String?, appending: Bool) async {
+        guard !isLoadingFolderChildren else { return }
+        folderRequestID += 1
+        let requestID = folderRequestID
+        isLoadingFolderChildren = true
+        folderBrowserErrorMessage = nil
+        defer {
+            if requestID == folderRequestID {
+                isLoadingFolderChildren = false
+            }
+        }
+
+        do {
+            let page = try await client.listMediaDirectoryChildren(
+                path: path,
+                afterName: afterName,
+                pageSize: 100
+            )
+            guard requestID == folderRequestID else { return }
+            guard page.directories.allSatisfy({ Self.isDirectChild($0, of: path) }) else {
+                childDirectories = []
+                nextFolderPageAfterName = nil
+                didLoadFolderChildren = false
+                folderBrowserErrorMessage = "The server returned an invalid folder list."
+                return
+            }
+            if appending {
+                var existingPaths = Set(childDirectories.map(\.path))
+                childDirectories.append(contentsOf: page.directories.filter { existingPaths.insert($0.path).inserted })
+            } else {
+                childDirectories = page.directories
+            }
+            nextFolderPageAfterName = page.nextAfterName
+            didLoadFolderChildren = true
+        } catch let error as CacheControlClientUnsupportedOperation
+            where error == .mediaDirectoryFolderBrowsing
+        {
+            supportsFolderBrowsing = false
+            didLoadFolderChildren = false
+            folderBrowserErrorMessage = "Folder browsing is unavailable. Enter an absolute path below."
+        } catch {
+            folderBrowserErrorMessage = Self.message(for: error)
+        }
+    }
+
+    private static func isCanonicalAllowedPath(_ path: String, allowedBases: [String]) -> Bool {
+        canonicalAbsolutePath(path) == path && allowedBases.contains { isAtOrBeneath(path, base: $0) }
+    }
+
+    private static func isDirectChild(_ child: MediaDirectoryChild, of parent: String) -> Bool {
+        guard
+            canonicalAbsolutePath(child.path) == child.path,
+            canonicalAbsolutePath(parent) == parent,
+            !child.name.isEmpty,
+            !child.name.contains("/"),
+            child.name != ".",
+            child.name != ".."
+        else {
+            return false
+        }
+        let expectedPath = parent == "/" ? "/\(child.name)" : "\(parent)/\(child.name)"
+        return child.path == expectedPath
+    }
+
+    private static func parentPath(of path: String, allowedBases: [String]) -> String? {
+        guard
+            let base =
+                allowedBases
+                .filter({ isAtOrBeneath(path, base: $0) })
+                .max(by: { $0.count < $1.count }), path != base,
+            let separator = path.lastIndex(of: "/")
+        else {
+            return nil
+        }
+        let parent = separator == path.startIndex ? "/" : String(path[..<separator])
+        return isAtOrBeneath(parent, base: base) ? parent : nil
     }
 
     private static func isAtOrBeneath(_ path: String, base: String) -> Bool {

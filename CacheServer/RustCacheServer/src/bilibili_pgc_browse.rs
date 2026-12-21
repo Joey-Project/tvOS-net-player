@@ -1,13 +1,16 @@
 use std::{sync::Arc, time::Duration};
 
 use bbdown_core::{
-    BiliClient, ClientConfig, Credentials, EndpointConfig, PGC_INDEX_MAX_PAGE_SIZE, PgcIndexKind,
-    PgcIndexPage, PgcIndexQuery, PgcTimetable, PgcTimetableKind, RestrictedAreaConfig,
+    BiliClient, ClientConfig, Credentials, EndpointConfig, PGC_INDEX_MAX_PAGE_SIZE,
+    PgcIndexFilterSelection, PgcIndexKind, PgcIndexOrder, PgcIndexPage, PgcIndexQuery,
+    PgcTimetable, PgcTimetableKind, RestrictedAreaConfig,
 };
 use tokio::sync::Semaphore;
 
 use crate::generated::tvos_net_player::v1::{
-    BilibiliAnimeTimetable, BilibiliAnimeTimetableDay, BilibiliMoviePage, BilibiliPgcTitle,
+    BilibiliAnimeTimetable, BilibiliAnimeTimetableDay, BilibiliMovieFilterOption,
+    BilibiliMovieFilters, BilibiliMovieOrder, BilibiliMoviePage, BilibiliPgcTitle,
+    ListBilibiliMoviesRequest,
 };
 
 const MAX_MOVIE_PAGE: u32 = 1_000;
@@ -19,7 +22,9 @@ const PGC_BROWSE_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum PgcBrowseError {
     InvalidPage,
+    InvalidMovieFilter,
     InvalidUpstreamPagination,
+    InvalidUpstreamMovieIndex,
     UpstreamUnavailable,
 }
 
@@ -57,8 +62,12 @@ impl BilibiliPgcBrowse {
         Ok(map_anime_timetable(timetable))
     }
 
-    pub(crate) async fn movies(&self, page: u32) -> Result<BilibiliMoviePage, PgcBrowseError> {
-        let requested_page = normalize_movie_page(page)?;
+    pub(crate) async fn movies(
+        &self,
+        request: ListBilibiliMoviesRequest,
+    ) -> Result<BilibiliMoviePage, PgcBrowseError> {
+        let requested_page = normalize_movie_page(request.page)?;
+        let query = movie_query(request, requested_page)?;
         let _permit = self
             .permits
             .acquire()
@@ -66,13 +75,14 @@ impl BilibiliPgcBrowse {
             .map_err(|_| PgcBrowseError::UpstreamUnavailable)?;
         let index = self
             .client
-            .pgc_index(
-                PgcIndexQuery::new(PgcIndexKind::Movie)
-                    .with_page(requested_page)
-                    .with_page_size(MOVIE_PAGE_SIZE),
-            )
+            .pgc_index(query)
             .await
-            .map_err(|_| PgcBrowseError::UpstreamUnavailable)?;
+            .map_err(|error| match error {
+                bbdown_core::Error::InvalidInput(_)
+                | bbdown_core::Error::Json(_)
+                | bbdown_core::Error::MissingField(_) => PgcBrowseError::InvalidUpstreamMovieIndex,
+                _ => PgcBrowseError::UpstreamUnavailable,
+            })?;
         let next_page = validate_next_page(requested_page, &index)?;
         Ok(BilibiliMoviePage {
             titles: index
@@ -82,11 +92,80 @@ impl BilibiliPgcBrowse {
                     season_id: item.season_id,
                     title: item.title,
                     subtitle: item.subtitle.unwrap_or_default(),
+                    episode_id: 0,
                 })
                 .collect(),
             next_page,
         })
     }
+
+    pub(crate) async fn movie_filters(&self) -> Result<BilibiliMovieFilters, PgcBrowseError> {
+        let _permit = self
+            .permits
+            .acquire()
+            .await
+            .map_err(|_| PgcBrowseError::UpstreamUnavailable)?;
+        let conditions = self
+            .client
+            .pgc_index_conditions(PgcIndexKind::Movie)
+            .await
+            .map_err(|_| PgcBrowseError::UpstreamUnavailable)?;
+        let mut filters = BilibiliMovieFilters::default();
+        for group in conditions.filters {
+            let options = match group.field.as_str() {
+                "area" => &mut filters.areas,
+                "style_id" => &mut filters.genres,
+                "release_date" => &mut filters.release_dates,
+                _ => continue,
+            };
+            let mut seen = std::collections::HashSet::new();
+            options.extend(group.values.into_iter().filter_map(|value| {
+                if matches!(value.keyword.as_str(), "" | "-1")
+                    || value.name.trim().is_empty()
+                    || !seen.insert(value.keyword.clone())
+                {
+                    return None;
+                }
+                Some(BilibiliMovieFilterOption {
+                    value: value.keyword,
+                    label: value.name,
+                })
+            }));
+        }
+        Ok(filters)
+    }
+}
+
+fn movie_query(
+    request: ListBilibiliMoviesRequest,
+    page: u32,
+) -> Result<PgcIndexQuery, PgcBrowseError> {
+    let order = match BilibiliMovieOrder::try_from(request.order) {
+        Ok(BilibiliMovieOrder::Popular) => PgcIndexOrder::Play,
+        Ok(BilibiliMovieOrder::RecentlyUpdated) => PgcIndexOrder::Updated,
+        Ok(BilibiliMovieOrder::Score) => PgcIndexOrder::Score,
+        Ok(BilibiliMovieOrder::ReleaseDate) => PgcIndexOrder::ReleaseDate,
+        Err(_) => return Err(PgcBrowseError::InvalidMovieFilter),
+    };
+    let filter = |value: String| {
+        if value.is_empty() {
+            Ok(None)
+        } else if value.len() > 256 || value.chars().any(char::is_control) {
+            Err(PgcBrowseError::InvalidMovieFilter)
+        } else {
+            Ok(Some(value))
+        }
+    };
+    Ok(PgcIndexQuery::new(PgcIndexKind::Movie)
+        .with_page(page)
+        .with_page_size(MOVIE_PAGE_SIZE)
+        .with_order(order)
+        .with_filters(PgcIndexFilterSelection {
+            area: filter(request.area)?,
+            style_id: filter(request.genre)?,
+            release_date: filter(request.release_date)?,
+            season_status: None,
+        }))
 }
 
 fn anonymous_client_config(endpoints: EndpointConfig) -> ClientConfig {
@@ -114,6 +193,11 @@ fn map_anime_timetable(timetable: PgcTimetable) -> BilibiliAnimeTimetable {
                         season_id: episode.season_id,
                         title: episode.title,
                         subtitle: publication_subtitle(&episode.pub_index, &episode.pub_time),
+                        episode_id: if episode.published && !episode.delayed {
+                            episode.episode_id.unwrap_or_default()
+                        } else {
+                            0
+                        },
                     })
                     .collect(),
             })
@@ -175,8 +259,9 @@ mod tests {
     };
 
     use super::{
-        BilibiliPgcBrowse, MAX_MOVIE_PAGE, MOVIE_PAGE_SIZE, PgcBrowseError,
-        anonymous_client_config, normalize_movie_page, validate_next_page,
+        BilibiliMovieOrder, BilibiliPgcBrowse, ListBilibiliMoviesRequest, MAX_MOVIE_PAGE,
+        MOVIE_PAGE_SIZE, PgcBrowseError, anonymous_client_config, normalize_movie_page,
+        validate_next_page,
     };
 
     #[derive(Clone, Debug)]
@@ -315,8 +400,10 @@ mod tests {
         assert_eq!(100, timetable.days[0].titles[0].season_id);
         assert_eq!("Anime One", timetable.days[0].titles[0].title);
         assert_eq!("Episode 1 | 12:30", timetable.days[0].titles[0].subtitle);
+        assert_eq!(10, timetable.days[0].titles[0].episode_id);
         assert_eq!("2026-12-22", timetable.days[1].date);
         assert_eq!("Episode 2 | 18:00", timetable.days[1].titles[0].subtitle);
+        assert_eq!(0, timetable.days[1].titles[0].episode_id);
 
         let (requests, peak) = server.await.expect("fixture server should finish");
         assert_eq!(1, requests.len());
@@ -336,13 +423,22 @@ mod tests {
         .await;
         let browse = fixture_browse(&base_url);
 
-        let first = browse.movies(0).await.expect("page zero should select one");
+        let first = browse
+            .movies(ListBilibiliMoviesRequest::default())
+            .await
+            .expect("page zero should select one");
         assert_eq!(51, first.titles[0].season_id);
         assert_eq!("Film One", first.titles[0].title);
         assert_eq!("Feature", first.titles[0].subtitle);
         assert_eq!(2, first.next_page);
 
-        let final_page = browse.movies(2).await.expect("second page should map");
+        let final_page = browse
+            .movies(ListBilibiliMoviesRequest {
+                page: 2,
+                ..Default::default()
+            })
+            .await
+            .expect("second page should map");
         assert_eq!(52, final_page.titles[0].season_id);
         assert_eq!(0, final_page.next_page);
 
@@ -360,6 +456,56 @@ mod tests {
                 .iter()
                 .all(|request| !request.has_proxy_authorization)
         );
+    }
+
+    #[tokio::test]
+    async fn movie_filters_map_options_and_apply_to_the_index() {
+        let conditions = r#"{"code":0,"data":{"filter":[{"field":"area","name":"Region","values":[{"keyword":"-1","name":"All"},{"keyword":"2","name":"Japan"}]},{"field":"style_id","name":"Genre","values":[{"keyword":"15","name":"Drama"}]},{"field":"release_date","name":"Year","values":[{"keyword":"2025","name":"2025"}]}],"order":[]}}"#;
+        let (base_url, server) =
+            fixture_server(vec![conditions, index_fixture(1, true)], Duration::ZERO).await;
+        let browse = fixture_browse(&base_url);
+        let filters = browse
+            .movie_filters()
+            .await
+            .expect("movie filters should map");
+        assert_eq!(1, filters.areas.len());
+        assert_eq!("Japan", filters.areas[0].label);
+        assert_eq!("15", filters.genres[0].value);
+        assert_eq!("2025", filters.release_dates[0].value);
+
+        browse
+            .movies(ListBilibiliMoviesRequest {
+                area: filters.areas[0].value.clone(),
+                genre: filters.genres[0].value.clone(),
+                release_date: filters.release_dates[0].value.clone(),
+                order: BilibiliMovieOrder::Score as i32,
+                ..Default::default()
+            })
+            .await
+            .expect("filtered page should map");
+        let (requests, _) = server.await.expect("fixture server should finish");
+        assert!(
+            requests[0]
+                .target
+                .starts_with("/pgc/season/index/condition?")
+        );
+        for query in ["order=4", "area=2", "style_id=15", "release_date=2025"] {
+            assert!(requests[1].target.contains(query));
+        }
+    }
+
+    #[tokio::test]
+    async fn mixed_upstream_movie_page_is_not_an_empty_catalog_or_network_failure() {
+        let mixed = r#"{"code":0,"data":{"has_next":1,"list":[{"season_id":10,"season_type":2,"title":"Film"},{"season_id":11,"season_type":1,"title":"Anime"}],"num":1,"size":20,"total":21}}"#;
+        let (base_url, server) = fixture_server(vec![mixed], Duration::ZERO).await;
+        let result = fixture_browse(&base_url)
+            .movies(ListBilibiliMoviesRequest::default())
+            .await;
+        assert!(matches!(
+            result,
+            Err(PgcBrowseError::InvalidUpstreamMovieIndex)
+        ));
+        server.await.expect("fixture server should finish");
     }
 
     #[test]
@@ -413,7 +559,14 @@ mod tests {
         let mut requests = JoinSet::new();
         for _ in 0..4 {
             let browse = browse.clone();
-            requests.spawn(async move { browse.movies(2).await });
+            requests.spawn(async move {
+                browse
+                    .movies(ListBilibiliMoviesRequest {
+                        page: 2,
+                        ..Default::default()
+                    })
+                    .await
+            });
         }
         while let Some(result) = requests.join_next().await {
             result
