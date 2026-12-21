@@ -33,6 +33,17 @@ public protocol CacheControlClient: Sendable {
     func listBilibiliMovies(page: UInt32) async throws -> BilibiliMoviePage
     func listBilibiliMovies(page: UInt32, query: BilibiliMovieQuery) async throws -> BilibiliMoviePage
     func getBilibiliMovieFilters() async throws -> BilibiliMovieFilters
+    func listBilibiliPgcIndex(
+        kind: BilibiliPgcIndexKind,
+        page: UInt32,
+        query: BilibiliPgcIndexQuery
+    ) async throws -> BilibiliPgcIndexPage
+    func getBilibiliPgcIndexFilters(kind: BilibiliPgcIndexKind) async throws -> BilibiliPgcIndexFilters
+    func searchBilibiliPgc(
+        keyword: String,
+        scope: BilibiliPgcSearchScope,
+        page: UInt32
+    ) async throws -> BilibiliPgcSearchPage
     func listBilibiliCredentialProfiles() async throws -> BilibiliCredentialProfilesSummary
     func startBilibiliLoginSession(
         profileID: String,
@@ -189,6 +200,16 @@ public struct CacheControlClientUnsupportedOperation: Error, Equatable, Sendable
         code: "bilibili_pgc_browse",
         message: "Bilibili PGC browsing is not supported by this cache server."
     )
+
+    public static let bilibiliPgcCatalog = CacheControlClientUnsupportedOperation(
+        code: "bilibili_pgc_catalog",
+        message: "Bilibili PGC catalog filtering requires a newer cache server."
+    )
+
+    public static let bilibiliPgcSearch = CacheControlClientUnsupportedOperation(
+        code: "bilibili_pgc_search",
+        message: "Bilibili PGC search requires a newer cache server."
+    )
 }
 
 public struct CacheControlClientRequestValidationError: Error, Equatable, Sendable {
@@ -224,6 +245,26 @@ public extension CacheControlClient {
 
     func getBilibiliMovieFilters() async throws -> BilibiliMovieFilters {
         throw CacheControlClientUnsupportedOperation.bilibiliPgcBrowse
+    }
+
+    func listBilibiliPgcIndex(
+        kind: BilibiliPgcIndexKind,
+        page: UInt32,
+        query: BilibiliPgcIndexQuery
+    ) async throws -> BilibiliPgcIndexPage {
+        throw CacheControlClientUnsupportedOperation.bilibiliPgcCatalog
+    }
+
+    func getBilibiliPgcIndexFilters(kind: BilibiliPgcIndexKind) async throws -> BilibiliPgcIndexFilters {
+        throw CacheControlClientUnsupportedOperation.bilibiliPgcCatalog
+    }
+
+    func searchBilibiliPgc(
+        keyword: String,
+        scope: BilibiliPgcSearchScope,
+        page: UInt32
+    ) async throws -> BilibiliPgcSearchPage {
+        throw CacheControlClientUnsupportedOperation.bilibiliPgcSearch
     }
 
     func getResolverSettings() async throws -> ResolverSettingsSnapshot {

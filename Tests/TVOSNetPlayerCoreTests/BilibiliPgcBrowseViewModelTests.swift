@@ -264,6 +264,140 @@ final class BilibiliPgcBrowseViewModelTests: XCTestCase {
         XCTAssertNil(model.animeErrorMessage)
         XCTAssertFalse(model.isLoadingAnime)
     }
+
+    func testAnimeAndDocumentaryCatalogsLoadFiltersApplyQueriesAndAutoAdvanceEmptyMixedPages() async throws {
+        let endpoint = try XCTUnwrap(CacheServerEndpoint.normalized(from: "cache.local"))
+        let client = FakePgcBrowseClient(
+            catalogFilters: [
+                .anime: BilibiliPgcIndexFilters(
+                    groups: [
+                        .init(field: "year", label: "年份", options: [.init(value: "[2026,2027)", label: "2026")]),
+                        .init(field: "style_id", label: "风格", options: [.init(value: "10010", label: "原创")]),
+                    ],
+                    orders: [.init(order: .startDate, label: "开播时间")]
+                ),
+                .documentary: BilibiliPgcIndexFilters(
+                    groups: [
+                        .init(field: "producer_id", label: "出品", options: [.init(value: "4", label: "央视")])
+                    ],
+                    orders: [.init(order: .danmaku, label: "弹幕数量")]
+                ),
+            ],
+            catalogPages: [
+                "anime:1:": [.success(BilibiliPgcIndexPage(titles: [], nextPage: 2))],
+                "anime:2:": [
+                    .success(
+                        BilibiliPgcIndexPage(
+                            titles: [.init(seasonID: 301, title: "Anime 2026", subtitle: "全12话", seasonType: 1)],
+                            nextPage: nil
+                        )
+                    )
+                ],
+                "anime:1:[2026,2027)": [
+                    .success(
+                        BilibiliPgcIndexPage(
+                            titles: [.init(seasonID: 302, title: "Filtered Anime", subtitle: "更新中", seasonType: 1)],
+                            nextPage: nil
+                        )
+                    )
+                ],
+                "documentary:1:": [
+                    .success(
+                        BilibiliPgcIndexPage(
+                            titles: [.init(seasonID: 401, title: "Doc One", subtitle: "全6集", seasonType: 3)],
+                            nextPage: 2
+                        )
+                    )
+                ],
+                "documentary:1:4": [
+                    .success(
+                        BilibiliPgcIndexPage(
+                            titles: [.init(seasonID: 402, title: "CCTV Doc", subtitle: "全8集", seasonType: 3)],
+                            nextPage: nil
+                        )
+                    )
+                ],
+            ]
+        )
+
+        let model = BilibiliPgcBrowseViewModel(clientFactory: { _ in client })
+        await model.loadCatalog(.anime, using: endpoint)
+        XCTAssertEqual(model.catalogState(for: .anime).titles.map(\.seasonID), [301])
+
+        await model.loadCatalogFilters(.anime)
+        XCTAssertEqual(model.catalogState(for: .anime).filters?.groups.count, 2)
+        await model.applyCatalogQuery(
+            BilibiliPgcIndexQuery(order: .startDate, filters: ["year": "[2026,2027)"]),
+            for: .anime
+        )
+        XCTAssertEqual(model.catalogState(for: .anime).titles.map(\.seasonID), [302])
+
+        await model.loadCatalog(.documentary)
+        XCTAssertEqual(model.catalogState(for: .documentary).titles.map(\.seasonID), [401])
+        XCTAssertTrue(model.canLoadMoreCatalog(for: .documentary))
+
+        await model.loadCatalogFilters(.documentary)
+        await model.applyCatalogQuery(
+            BilibiliPgcIndexQuery(order: .danmaku, filters: ["producer_id": "4"]),
+            for: .documentary
+        )
+        XCTAssertEqual(model.catalogState(for: .documentary).titles.map(\.seasonID), [402])
+        XCTAssertFalse(model.canLoadMoreCatalog(for: .documentary))
+    }
+
+    func testTypedPgcSearchPaginatesAndDiscardsStaleQueryOnNewSubmissionOrEndpointChange() async throws {
+        let endpoint = try XCTUnwrap(CacheServerEndpoint.normalized(from: "cache.local"))
+        let client = FakePgcBrowseClient(
+            searchPages: [
+                "all:1:流浪地球": [
+                    .success(
+                        BilibiliPgcSearchPage(
+                            titles: [.init(seasonID: 48_706, title: "流浪地球3", subtitle: "电影", seasonType: 2)],
+                            nextPage: 2,
+                            total: 2
+                        )
+                    )
+                ],
+                "all:2:流浪地球": [
+                    .success(
+                        BilibiliPgcSearchPage(
+                            titles: [.init(seasonID: 48_707, title: "流浪地球2", subtitle: "电影", seasonType: 2)],
+                            nextPage: nil,
+                            total: 2
+                        )
+                    )
+                ],
+                "documentary:1:舌尖": [
+                    .success(
+                        BilibiliPgcSearchPage(
+                            titles: [.init(seasonID: 95_645, title: "舌尖上的中国4", subtitle: "纪录片", seasonType: 3)],
+                            nextPage: nil,
+                            total: 1
+                        )
+                    )
+                ],
+            ]
+        )
+
+        let model = BilibiliPgcBrowseViewModel(clientFactory: { _ in client })
+        model.useSupportedEndpoint(endpoint)
+        await model.submitSearch(keyword: "流浪地球", scope: .all)
+        XCTAssertEqual(model.searchTitles.map(\.seasonID), [48_706])
+        XCTAssertEqual(model.searchTotal, 2)
+        XCTAssertTrue(model.canLoadMoreSearchResults)
+
+        await model.loadMoreSearchResults()
+        XCTAssertEqual(model.searchTitles.map(\.seasonID), [48_706, 48_707])
+        XCTAssertFalse(model.canLoadMoreSearchResults)
+
+        await model.submitSearch(keyword: "舌尖", scope: .documentary)
+        XCTAssertEqual(model.searchTitles.map(\.seasonID), [95_645])
+        XCTAssertEqual(model.activeSearchScope, .documentary)
+
+        model.useSupportedEndpoint(nil)
+        XCTAssertTrue(model.searchTitles.isEmpty)
+        XCTAssertFalse(model.hasSubmittedSearch)
+    }
 }
 
 private enum FakePgcBrowseError: Error, Sendable {
@@ -277,6 +411,9 @@ private actor FakePgcBrowseClient: CacheControlClient {
     private let suspendedMoviePages: Set<UInt32>
     private let suspendAnimeResponse: Bool
     private let suspendedMovieQueries: Set<String>
+    private let catalogFilters: [BilibiliPgcIndexKind: BilibiliPgcIndexFilters]
+    private var catalogPages: [String: [Result<BilibiliPgcIndexPage, FakePgcBrowseError>]]
+    private var searchPages: [String: [Result<BilibiliPgcSearchPage, FakePgcBrowseError>]]
     private var animeRequestStarted = false
     private var animeStartWaiters: [CheckedContinuation<Void, Never>] = []
     private var animeResponseContinuation: CheckedContinuation<[BilibiliAnimeTimetableDay], Error>?
@@ -291,13 +428,19 @@ private actor FakePgcBrowseClient: CacheControlClient {
         moviePages: [UInt32: [Result<BilibiliMoviePage, FakePgcBrowseError>]] = [:],
         suspendedMoviePages: Set<UInt32> = [],
         suspendAnimeResponse: Bool = false,
-        suspendedMovieQueries: Set<String> = []
+        suspendedMovieQueries: Set<String> = [],
+        catalogFilters: [BilibiliPgcIndexKind: BilibiliPgcIndexFilters] = [:],
+        catalogPages: [String: [Result<BilibiliPgcIndexPage, FakePgcBrowseError>]] = [:],
+        searchPages: [String: [Result<BilibiliPgcSearchPage, FakePgcBrowseError>]] = [:]
     ) {
         self.animeDays = animeDays
         self.moviePages = moviePages
         self.suspendedMoviePages = suspendedMoviePages
         self.suspendAnimeResponse = suspendAnimeResponse
         self.suspendedMovieQueries = suspendedMovieQueries
+        self.catalogFilters = catalogFilters
+        self.catalogPages = catalogPages
+        self.searchPages = searchPages
     }
 
     func getServerInfo() async throws -> CacheServerSummary {
@@ -340,6 +483,42 @@ private actor FakePgcBrowseClient: CacheControlClient {
 
     func getBilibiliMovieFilters() async throws -> BilibiliMovieFilters {
         BilibiliMovieFilters(areas: [.init(value: "jp", label: "Japan")], genres: [], releaseDates: [])
+    }
+
+    func getBilibiliPgcIndexFilters(kind: BilibiliPgcIndexKind) async throws -> BilibiliPgcIndexFilters {
+        guard let filters = catalogFilters[kind] else {
+            throw FakePgcBrowseError.unexpectedCall
+        }
+        return filters
+    }
+
+    func listBilibiliPgcIndex(
+        kind: BilibiliPgcIndexKind,
+        page: UInt32,
+        query: BilibiliPgcIndexQuery
+    ) async throws -> BilibiliPgcIndexPage {
+        let filterValue = query.filters.values.sorted().joined(separator: ",")
+        let key = "\(kind.rawValue):\(page):\(filterValue)"
+        guard var responses = catalogPages[key], !responses.isEmpty else {
+            throw FakePgcBrowseError.unexpectedCall
+        }
+        let response = responses.removeFirst()
+        catalogPages[key] = responses
+        return try response.get()
+    }
+
+    func searchBilibiliPgc(
+        keyword: String,
+        scope: BilibiliPgcSearchScope,
+        page: UInt32
+    ) async throws -> BilibiliPgcSearchPage {
+        let key = "\(scope.rawValue):\(page):\(keyword)"
+        guard var responses = searchPages[key], !responses.isEmpty else {
+            throw FakePgcBrowseError.unexpectedCall
+        }
+        let response = responses.removeFirst()
+        searchPages[key] = responses
+        return try response.get()
     }
 
     private func takeMoviePageResponse(_ page: UInt32) throws -> BilibiliMoviePage {

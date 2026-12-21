@@ -587,8 +587,9 @@ final class UIPlaybackTests: XCTestCase {
         app.launch()
 
         let animeRoot = identifiedElement("anime-timetable-list")
-        let animeTab = homeTab(identifier: "home-tab-anime", label: "Anime Timetable")
+        let animeTab = homeTab(identifier: "home-tab-anime", label: "Anime")
         let moviesTab = homeTab(identifier: "home-tab-movies", label: "Movies")
+        let documentariesTab = homeTab(identifier: "home-tab-documentaries", label: "Documentaries")
         let cacheTab = homeTab(identifier: "home-tab-cache", label: "Cache")
         XCTAssertTrue(animeRoot.waitForExistence(timeout: 25), "Relaunch should restore the Anime native list root.")
         XCTAssertTrue(isVisible(animeRoot))
@@ -610,6 +611,11 @@ final class UIPlaybackTests: XCTestCase {
         XCUIRemote.shared.press(.select)
         XCTAssertTrue(isVisible(identifiedElement("movie-index-list")))
         XCTAssertTrue(focusHomeTabFromContent(moviesTab))
+        XCUIRemote.shared.press(.right)
+        XCTAssertTrue(waitUntil(timeout: 5) { documentariesTab.hasFocus })
+        XCUIRemote.shared.press(.select)
+        XCTAssertTrue(isVisible(identifiedElement("documentary-index-list")))
+        XCTAssertTrue(focusHomeTabFromContent(documentariesTab))
         XCUIRemote.shared.press(.right)
         XCTAssertTrue(waitUntil(timeout: 5) { cacheTab.hasFocus })
         XCUIRemote.shared.press(.select)
@@ -783,11 +789,12 @@ final class UIPlaybackTests: XCTestCase {
 
     private func verifyDisconnectedHomeTabTraversal(addressField: XCUIElement) {
         let remote = XCUIRemote.shared
-        let anime = homeTab(identifier: "home-tab-anime", label: "Anime Timetable")
+        let anime = homeTab(identifier: "home-tab-anime", label: "Anime")
         let movies = homeTab(identifier: "home-tab-movies", label: "Movies")
+        let documentaries = homeTab(identifier: "home-tab-documentaries", label: "Documentaries")
         let cache = homeTab(identifier: "home-tab-cache", label: "Cache")
         let settings = homeTab(identifier: "home-tab-settings", label: "Settings")
-        XCTAssertTrue(anime.exists && movies.exists && cache.exists && settings.exists)
+        XCTAssertTrue(anime.exists && movies.exists && documentaries.exists && cache.exists && settings.exists)
         XCTAssertTrue(isVisible(identifiedElement("settings-tab-content")))
         XCTAssertTrue(addressField.hasFocus, "The disconnected fixture must begin in Settings with address focus.")
         XCTAssertTrue(
@@ -795,13 +802,13 @@ final class UIPlaybackTests: XCTestCase {
             "Remote focus could not reach the native Settings tab from its server field."
         )
 
-        for expected in [cache, movies, anime] {
+        for expected in [cache, documentaries, movies, anime] {
             remote.press(.left)
             XCTAssertTrue(waitUntil(timeout: 3) { expected.hasFocus }, "Remote left did not focus the expected tab.")
         }
         remote.press(.select)
         assertDisconnectedPgcRoot(
-            tab: anime, rootIdentifier: "anime-timetable-list", label: "Anime Timetable")
+            tab: anime, rootIdentifier: "anime-timetable-list", label: "Anime")
 
         XCTAssertTrue(focusHomeTabFromContent(anime))
         remote.press(.right)
@@ -810,6 +817,13 @@ final class UIPlaybackTests: XCTestCase {
         assertDisconnectedPgcRoot(tab: movies, rootIdentifier: "movie-index-list", label: "Movies")
 
         XCTAssertTrue(focusHomeTabFromContent(movies))
+        remote.press(.right)
+        XCTAssertTrue(waitUntil(timeout: 3) { documentaries.hasFocus })
+        remote.press(.select)
+        assertDisconnectedPgcRoot(
+            tab: documentaries, rootIdentifier: "documentary-index-list", label: "Documentaries")
+
+        XCTAssertTrue(focusHomeTabFromContent(documentaries))
         remote.press(.right)
         XCTAssertTrue(waitUntil(timeout: 3) { cache.hasFocus })
         remote.press(.select)

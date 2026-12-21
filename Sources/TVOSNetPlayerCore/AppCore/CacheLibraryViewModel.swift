@@ -38,6 +38,8 @@ public final class CacheLibraryViewModel: ObservableObject {
     @Published public private(set) var canDeleteLibraryItems = false
     @Published public private(set) var supportsResolverSettingsWrite = false
     @Published public private(set) var supportsBilibiliPgcBrowse = false
+    @Published public private(set) var supportsBilibiliPgcCatalog = false
+    @Published public private(set) var supportsBilibiliPgcSearch = false
     @Published public private(set) var resolverSettingsEndpoint: CacheServerEndpoint?
     @Published public private(set) var mediaDirectorySettingsEndpoint: CacheServerEndpoint?
 
@@ -88,6 +90,26 @@ public final class CacheLibraryViewModel: ObservableObject {
 
     public var bilibiliPgcBrowseEndpoint: CacheServerEndpoint? {
         guard supportsBilibiliPgcBrowse,
+            let loadedEndpoint,
+            CacheServerEndpoint.normalized(from: serverAddressText) == loadedEndpoint
+        else {
+            return nil
+        }
+        return loadedEndpoint
+    }
+
+    public var bilibiliPgcCatalogEndpoint: CacheServerEndpoint? {
+        guard supportsBilibiliPgcCatalog,
+            let loadedEndpoint,
+            CacheServerEndpoint.normalized(from: serverAddressText) == loadedEndpoint
+        else {
+            return nil
+        }
+        return loadedEndpoint
+    }
+
+    public var bilibiliPgcSearchEndpoint: CacheServerEndpoint? {
+        guard supportsBilibiliPgcSearch,
             let loadedEndpoint,
             CacheServerEndpoint.normalized(from: serverAddressText) == loadedEndpoint
         else {
@@ -241,6 +263,8 @@ public final class CacheLibraryViewModel: ObservableObject {
             canDeleteLibraryItems = serverInfo.supportsLibraryItemDelete
             supportsResolverSettingsWrite = serverInfo.supportsResolverSettingsWrite
             supportsBilibiliPgcBrowse = serverInfo.supportsBilibiliPgcBrowse
+            supportsBilibiliPgcCatalog = serverInfo.supportsBilibiliPgcCatalog
+            supportsBilibiliPgcSearch = serverInfo.supportsBilibiliPgcSearch
             resolverSettingsEndpoint = serverInfo.supportsResolverSettingsWrite ? endpoint : nil
             mediaDirectorySettingsEndpoint = serverInfo.supportsMediaDirectorySettings ? endpoint : nil
             self.cacheRoots = cacheRoots
@@ -265,6 +289,8 @@ public final class CacheLibraryViewModel: ObservableObject {
 
             loadedEndpoint = nil
             supportsBilibiliPgcBrowse = false
+            supportsBilibiliPgcCatalog = false
+            supportsBilibiliPgcSearch = false
             supportsResolverSettingsWrite = false
             resolverSettingsEndpoint = nil
             mediaDirectorySettingsEndpoint = nil
@@ -773,6 +799,8 @@ public final class CacheLibraryViewModel: ObservableObject {
         invalidateHLSCacheStatusRefresh()
         loadedEndpoint = nil
         supportsBilibiliPgcBrowse = false
+        supportsBilibiliPgcCatalog = false
+        supportsBilibiliPgcSearch = false
         supportsResolverSettingsWrite = false
         resolverSettingsEndpoint = nil
         mediaDirectorySettingsEndpoint = nil

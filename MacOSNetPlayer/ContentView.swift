@@ -21,6 +21,8 @@ struct ContentView: View {
     @State private var isMediaDirectorySettingsPresented = false
     @State private var mediaDirectorySettingsSheetEndpoint: CacheServerEndpoint?
     @State private var presentedPgcBrowseList: PgcBrowseList?
+    @State private var activePgcFilterKind: BilibiliPgcIndexKind?
+    @State private var isMovieFiltersPresented = false
     @State private var pgcBrowsePresentationID = UUID()
     @State private var pgcResolutionTask: Task<Void, Never>?
     @State private var pgcResolutionPresentationID: UUID?
@@ -35,7 +37,10 @@ struct ContentView: View {
 
     private enum PgcBrowseList: String, Identifiable, Equatable {
         case animeTimetable
+        case animeCatalog
         case movieIndex
+        case documentaryCatalog
+        case pgcSearch
 
         var id: String { rawValue }
     }
@@ -148,11 +153,46 @@ struct ContentView: View {
             }
         }
         .sheet(item: $presentedPgcBrowseList, onDismiss: invalidatePgcResolution) { list in
-            switch list {
-            case .animeTimetable:
-                animeTimetableSheet
-            case .movieIndex:
-                movieIndexSheet
+            Group {
+                switch list {
+                case .animeTimetable:
+                    animeTimetableSheet
+                case .animeCatalog:
+                    pgcCatalogSheet(kind: .anime, title: "Anime Catalog")
+                case .movieIndex:
+                    if cacheModel.bilibiliPgcCatalogEndpoint != nil {
+                        pgcCatalogSheet(kind: .movie, title: "Movie Index")
+                    } else {
+                        movieIndexSheet
+                    }
+                case .documentaryCatalog:
+                    pgcCatalogSheet(kind: .documentary, title: "Documentaries")
+                case .pgcSearch:
+                    BilibiliPgcSearchSheet(
+                        model: pgcBrowseModel,
+                        initialScope: .all,
+                        canSelectTitle: bilibiliModel.canPreparePgcSeason
+                            && cacheModel.bilibiliPgcBrowseEndpoint != nil,
+                        isResolving: bilibiliModel.isResolving,
+                        resolutionError: pgcSeasonResolutionError
+                    ) { title in
+                        selectPgcTitle(title)
+                    }
+                }
+            }
+            .sheet(item: $activePgcFilterKind) { kind in
+                BilibiliPgcFiltersSheet(
+                    kind: kind,
+                    title: macPgcFilterTitle(for: kind),
+                    model: pgcBrowseModel
+                ) { query in
+                    Task { await pgcBrowseModel.applyCatalogQuery(query, for: kind) }
+                }
+            }
+            .sheet(isPresented: $isMovieFiltersPresented) {
+                BilibiliMovieFiltersSheet(model: pgcBrowseModel) { query in
+                    Task { await pgcBrowseModel.applyMovieQuery(query) }
+                }
             }
         }
     }
@@ -352,6 +392,14 @@ struct ContentView: View {
             }
             .navigationTitle("Movie Index")
             .toolbar {
+                ToolbarItem(placement: .automatic) {
+                    Button {
+                        isMovieFiltersPresented = true
+                    } label: {
+                        Label("Filters", systemImage: "line.3.horizontal.decrease")
+                    }
+                    .accessibilityIdentifier("bilibili-movie-filters")
+                }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Done") { closePgcBrowseList() }
                 }
@@ -359,6 +407,112 @@ struct ContentView: View {
         }
         .frame(minWidth: 560, minHeight: 420)
         .task { await pgcBrowseModel.loadMovies() }
+    }
+
+    private func macPgcFilterTitle(for kind: BilibiliPgcIndexKind) -> String {
+        switch kind {
+        case .anime: "Anime Filters"
+        case .movie: "Movie Filters"
+        case .documentary: "Documentary Filters"
+        case .guochuang: "Guochuang Filters"
+        }
+    }
+
+    private func pgcCatalogSheet(kind: BilibiliPgcIndexKind, title sheetTitle: String) -> some View {
+        let state = pgcBrowseModel.catalogState(for: kind)
+        return NavigationStack {
+            List {
+                if bilibiliModel.isResolving {
+                    ProgressView("Resolving selected season")
+                }
+                if let failed = failedPgcSeason, let errorMessage = pgcSeasonResolutionError {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(errorMessage).foregroundStyle(.red)
+                        Button("Retry \(failed.title)") { selectPgcTitle(failed) }
+                    }
+                }
+                if state.isLoading && state.titles.isEmpty {
+                    ProgressView("Loading \(sheetTitle.lowercased())")
+                }
+                if let errorMessage = state.errorMessage {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(errorMessage).foregroundStyle(.red)
+                        if pgcBrowseModel.canRetryCatalog(for: kind) {
+                            Button("Retry") {
+                                Task {
+                                    if !state.hasLoadedFirstPage {
+                                        await pgcBrowseModel.loadCatalog(kind)
+                                    } else {
+                                        await pgcBrowseModel.loadMoreCatalog(kind)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if state.hasLoadedFirstPage,
+                    state.titles.isEmpty,
+                    !state.isLoading,
+                    !state.isLoadingMore,
+                    state.errorMessage == nil
+                {
+                    Text(
+                        pgcBrowseModel.canLoadMoreCatalog(for: kind)
+                            ? "No matching titles on this page."
+                            : (state.query == BilibiliPgcIndexQuery()
+                                ? "No titles available." : "No titles match these filters.")
+                    )
+                    .foregroundStyle(.secondary)
+                }
+                ForEach(state.titles, id: \.seasonID) { item in
+                    Button {
+                        selectPgcTitle(item)
+                    } label: {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(item.title)
+                            if !item.subtitle.isEmpty {
+                                Text(item.subtitle).font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .focused($focusedPgcSeasonID, equals: item.seasonID)
+                    .disabled(!bilibiliModel.canPreparePgcSeason || cacheModel.bilibiliPgcBrowseEndpoint == nil)
+                    .accessibilityIdentifier("bilibili-pgc-\(kind.rawValue)-season-\(item.seasonID)")
+                    .task(id: item.seasonID) {
+                        await pgcBrowseModel.loadMoreCatalogIfNeeded(kind, appearingSeasonID: item.seasonID)
+                    }
+                }
+                if state.isLoadingMore {
+                    ProgressView("Loading more")
+                }
+                if pgcBrowseModel.canLoadMoreCatalog(for: kind) {
+                    Button("Load More", systemImage: "chevron.down.circle") {
+                        Task { await pgcBrowseModel.loadMoreCatalog(kind) }
+                    }
+                    .accessibilityIdentifier("bilibili-pgc-\(kind.rawValue)-load-more")
+                }
+                if pgcBrowseModel.hasReachedCatalogPageLimit(for: kind) {
+                    Text("Page limit reached.").foregroundStyle(.secondary)
+                }
+            }
+            .navigationTitle(sheetTitle)
+            .toolbar {
+                ToolbarItem(placement: .automatic) {
+                    Button {
+                        activePgcFilterKind = kind
+                    } label: {
+                        Label("Filters", systemImage: "line.3.horizontal.decrease")
+                    }
+                    .accessibilityIdentifier("bilibili-\(kind.rawValue)-filters")
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { closePgcBrowseList() }
+                }
+            }
+        }
+        .frame(minWidth: 560, minHeight: 420)
+        .task { await pgcBrowseModel.loadCatalog(kind) }
     }
 
     private var selectedItem: CacheLibraryItem? {
@@ -417,20 +571,53 @@ struct ContentView: View {
             }
 
             if cacheModel.bilibiliPgcBrowseEndpoint != nil {
-                HStack(spacing: 8) {
-                    Button {
-                        presentPgcBrowseList(.animeTimetable)
-                    } label: {
-                        Label("Anime Timetable", systemImage: "calendar")
-                    }
-                    .accessibilityIdentifier("bilibili-pgc-anime-open")
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 8) {
+                        Button {
+                            presentPgcBrowseList(.animeTimetable)
+                        } label: {
+                            Label("Timetable", systemImage: "calendar")
+                        }
+                        .accessibilityIdentifier("bilibili-pgc-anime-open")
 
-                    Button {
-                        presentPgcBrowseList(.movieIndex)
-                    } label: {
-                        Label("Movie Index", systemImage: "film.stack")
+                        if cacheModel.bilibiliPgcCatalogEndpoint != nil {
+                            Button {
+                                presentPgcBrowseList(.animeCatalog)
+                            } label: {
+                                Label("Anime", systemImage: "sparkles.tv")
+                            }
+                            .accessibilityIdentifier("bilibili-pgc-anime-catalog-open")
+                        }
+
+                        Button {
+                            presentPgcBrowseList(.movieIndex)
+                        } label: {
+                            Label("Movies", systemImage: "film.stack")
+                        }
+                        .accessibilityIdentifier("bilibili-pgc-movie-open")
                     }
-                    .accessibilityIdentifier("bilibili-pgc-movie-open")
+
+                    if cacheModel.bilibiliPgcCatalogEndpoint != nil || cacheModel.bilibiliPgcSearchEndpoint != nil {
+                        HStack(spacing: 8) {
+                            if cacheModel.bilibiliPgcCatalogEndpoint != nil {
+                                Button {
+                                    presentPgcBrowseList(.documentaryCatalog)
+                                } label: {
+                                    Label("Documentaries", systemImage: "globe.asia.australia")
+                                }
+                                .accessibilityIdentifier("bilibili-pgc-documentary-open")
+                            }
+
+                            if cacheModel.bilibiliPgcSearchEndpoint != nil {
+                                Button {
+                                    presentPgcBrowseList(.pgcSearch)
+                                } label: {
+                                    Label("Search PGC", systemImage: "magnifyingglass")
+                                }
+                                .accessibilityIdentifier("bilibili-pgc-search-open")
+                            }
+                        }
+                    }
                 }
             }
 
