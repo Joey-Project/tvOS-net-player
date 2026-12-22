@@ -30,6 +30,21 @@ else
   DESTINATION="id=${SIMULATOR_ID}"
 fi
 
+# Build the app target first on a cold DerivedData so SwiftPM's GRPCProtobufGenerator
+# build-tool plugin emits its generated Swift files before `test` promotes shared
+# package targets into dynamic PackageFrameworks (Xcode 26.6 omits the plugin task when
+# the multi-target test build runs first against a cold DerivedData).
+xcodebuild \
+  -onlyUsePackageVersionsFromResolvedFile \
+  -skipPackagePluginValidation \
+  -project "${PROJECT_PATH}" \
+  -scheme "${SCHEME}" \
+  -configuration "${CONFIGURATION}" \
+  -destination "${DESTINATION}" \
+  -derivedDataPath "${DERIVED_DATA_PATH}" \
+  CODE_SIGNING_ALLOWED=NO \
+  build
+
 xcodebuild \
   -onlyUsePackageVersionsFromResolvedFile \
   -skipPackagePluginValidation \

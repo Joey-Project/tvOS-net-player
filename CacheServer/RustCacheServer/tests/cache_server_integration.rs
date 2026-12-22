@@ -6,7 +6,7 @@ use std::{
 };
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 use reqwest::StatusCode;
 use tempfile::TempDir;
 use tokio::task::JoinHandle;
@@ -26,7 +26,7 @@ use tvos_net_player_cache_server::{
     run_grpc_server, run_media_server,
 };
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 use tvos_net_player_cache_server::generated::tvos_net_player::v1::PlaybackProtocol;
 
 #[tokio::test]
@@ -58,12 +58,12 @@ async fn serves_library_control_plane_and_http_range_media() {
         info.capabilities
             .contains(&(ServerCapability::LibraryItemDelete as i32))
     );
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     assert!(
         info.capabilities
             .contains(&(ServerCapability::HttpRange as i32))
     );
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(unix))]
     assert!(
         !info
             .capabilities
@@ -92,7 +92,7 @@ async fn serves_library_control_plane_and_http_range_media() {
     assert_eq!("Movies/Sample Clip.mp4", item.subtitle);
     assert_eq!(LibrarySource::LocalCache as i32, item.source);
 
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     {
         assert_eq!(1, item.variants.len());
         assert_eq!(PlaybackProtocol::HttpFile as i32, item.variants[0].protocol);
@@ -140,7 +140,7 @@ async fn serves_library_control_plane_and_http_range_media() {
         );
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(unix))]
     {
         assert!(item.variants.is_empty());
         let error = library_client
@@ -168,7 +168,6 @@ async fn rejects_path_escape_and_symlink_media() {
     assert_eq!(Code::NotFound, traversal_error.code());
 
     let linked_id = item_id("Movies/Linked Outside.mp4");
-    #[cfg(target_os = "macos")]
     let linked_error = library_client
         .get_playback_source(GetPlaybackSourceRequest {
             item_id: linked_id,
@@ -176,17 +175,9 @@ async fn rejects_path_escape_and_symlink_media() {
         })
         .await
         .unwrap_err();
-    #[cfg(not(target_os = "macos"))]
-    let linked_error = library_client
-        .get_playback_source(GetPlaybackSourceRequest {
-            item_id: linked_id,
-            variant_id: "original".to_owned(),
-        })
-        .await
-        .unwrap_err();
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     assert_eq!(Code::NotFound, linked_error.code());
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(unix))]
     assert_eq!(Code::FailedPrecondition, linked_error.code());
 }
 
@@ -351,7 +342,7 @@ async fn discovers_multiple_read_only_media_roots_without_granting_mutation() {
             .any(|item| item.read_only && item.title == "Reconnected")
     );
 
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     {
         let item = items
             .iter()
@@ -377,7 +368,7 @@ async fn discovers_multiple_read_only_media_roots_without_granting_mutation() {
 }
 
 #[tokio::test]
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 async fn read_only_imports_use_media_allowlist_mime_and_explicit_narrowing() {
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path().join("Imports");
@@ -560,7 +551,7 @@ async fn configures_lan_media_directories_with_revision_and_base_restrictions() 
     );
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 #[tokio::test]
 async fn derives_playback_host_from_grpc_local_addr_for_wildcard_media_listener() {
     let server = TestServer::start_with_media_listen_host("0.0.0.0").await;
@@ -860,7 +851,7 @@ impl TestServer {
         .await
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     async fn start_with_import_extension_override(root: PathBuf, extensions: Vec<String>) -> Self {
         Self::start_with_import_override("127.0.0.1", vec![root], Vec::new(), Some(extensions))
             .await
