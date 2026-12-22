@@ -51,7 +51,13 @@ public final class BilibiliPgcBrowseViewModel: ObservableObject {
     @Published public private(set) var catalogs: [BilibiliPgcIndexKind: BilibiliPgcCatalogState] = [:]
 
     @Published public var searchKeyword = ""
-    @Published public var searchScope: BilibiliPgcSearchScope = .all
+    @Published public var searchScope: BilibiliPgcSearchScope = .all {
+        didSet {
+            if searchScope != oldValue {
+                clearStaleSearchResultsForScopeChange()
+            }
+        }
+    }
     @Published public private(set) var searchTitles: [BilibiliPgcTitle] = []
     @Published public private(set) var searchTotal: UInt64 = 0
     @Published public private(set) var searchErrorMessage: String?
@@ -416,6 +422,16 @@ public final class BilibiliPgcBrowseViewModel: ObservableObject {
 
     public func clearSearch() {
         resetSearchState(preserveDraftInputs: false)
+    }
+
+    private func clearStaleSearchResultsForScopeChange() {
+        guard
+            hasSubmittedSearch || !searchTitles.isEmpty || searchErrorMessage != nil || isSearching
+                || isLoadingMoreSearch
+        else {
+            return
+        }
+        resetSearchState(preserveDraftInputs: true)
     }
 
     public func submitSearch(keyword: String? = nil, scope: BilibiliPgcSearchScope? = nil) async {

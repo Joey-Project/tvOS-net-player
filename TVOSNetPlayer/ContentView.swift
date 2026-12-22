@@ -403,7 +403,11 @@ struct ContentView: View {
                 initialScope: scope,
                 canSelectTitle: bilibiliModel.canPreparePgcSeason && cacheModel.bilibiliPgcBrowseEndpoint != nil,
                 isResolving: bilibiliModel.isResolving,
-                resolutionError: pgcSeasonResolutionError
+                resolutionError: pgcSeasonResolutionError,
+                onSearchContextChanged: {
+                    failedPgcSeason = nil
+                    pgcSeasonResolutionError = nil
+                }
             ) { title in
                 activePgcSearchScope = nil
                 selectPgcTitle(title, fromSearch: true)

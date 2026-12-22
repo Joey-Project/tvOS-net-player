@@ -8,6 +8,7 @@ public struct BilibiliPgcSearchSheet: View {
     private let canSelectTitle: Bool
     private let isResolving: Bool
     private let resolutionError: String?
+    private let onSearchContextChanged: (() -> Void)?
     private let onSelectTitle: (BilibiliPgcTitle) -> Void
 
     public init(
@@ -16,6 +17,7 @@ public struct BilibiliPgcSearchSheet: View {
         canSelectTitle: Bool = true,
         isResolving: Bool = false,
         resolutionError: String? = nil,
+        onSearchContextChanged: (() -> Void)? = nil,
         onSelectTitle: @escaping (BilibiliPgcTitle) -> Void
     ) {
         self.model = model
@@ -23,6 +25,7 @@ public struct BilibiliPgcSearchSheet: View {
         self.canSelectTitle = canSelectTitle
         self.isResolving = isResolving
         self.resolutionError = resolutionError
+        self.onSearchContextChanged = onSearchContextChanged
         self.onSelectTitle = onSelectTitle
     }
 
@@ -35,9 +38,11 @@ public struct BilibiliPgcSearchSheet: View {
                             .submitLabel(.search)
                             .accessibilityIdentifier("bilibili-pgc-search-field")
                             .onSubmit {
+                                onSearchContextChanged?()
                                 Task { await model.submitSearch() }
                             }
                         Button {
+                            onSearchContextChanged?()
                             Task { await model.submitSearch() }
                         } label: {
                             Label("Search", systemImage: "magnifyingglass")
@@ -161,6 +166,9 @@ public struct BilibiliPgcSearchSheet: View {
         #if os(macOS)
             .frame(minWidth: 560, minHeight: 460)
         #endif
+        .onChange(of: model.searchScope) { _, _ in
+            onSearchContextChanged?()
+        }
         .onAppear {
             if !model.hasSubmittedSearch && model.searchKeyword.isEmpty {
                 model.searchScope = initialScope

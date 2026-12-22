@@ -130,8 +130,8 @@ checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
 name = "bbdown-core"
-version = "0.12.0"
-source = "git+https://github.com/Joey-Project/BBDown-rust?rev=09ac606e1b17898c86f03a0017198b3c390dcd79#09ac606e1b17898c86f03a0017198b3c390dcd79"
+version = "0.12.1"
+source = "git+https://github.com/Joey-Project/BBDown-rust?rev=0b6e78fa77251a5e37c7ceda28a0cde7a9dac8d3#0b6e78fa77251a5e37c7ceda28a0cde7a9dac8d3"
 dependencies = [
  "base64",
  "danmaku-renderer",

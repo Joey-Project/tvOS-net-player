@@ -394,6 +394,11 @@ final class BilibiliPgcBrowseViewModelTests: XCTestCase {
         XCTAssertEqual(model.searchTitles.map(\.seasonID), [95_645])
         XCTAssertEqual(model.activeSearchScope, .documentary)
 
+        model.searchScope = .anime
+        XCTAssertTrue(model.searchTitles.isEmpty)
+        XCTAssertFalse(model.hasSubmittedSearch)
+        XCTAssertEqual(model.searchKeyword, "舌尖")
+
         model.useSupportedEndpoint(nil)
         XCTAssertTrue(model.searchTitles.isEmpty)
         XCTAssertFalse(model.hasSubmittedSearch)

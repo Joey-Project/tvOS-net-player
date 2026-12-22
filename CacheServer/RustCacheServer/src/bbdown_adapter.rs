@@ -4512,11 +4512,12 @@ fn ensure_resolution_materialization_budget(
             }
         }
         ResolvedContent::Season(season) => {
-            let episodes = if resolve_should_use_full_episode_list(input) {
+            let raw_episodes = if resolve_should_use_full_episode_list(input) {
                 &season.season.episodes
             } else {
                 &season.selected_episodes
             };
+            let episodes = playable_season_episodes(raw_episodes);
             let candidate_count = episodes.len().min(candidate_limit);
             let cover_uri_bytes = if include_candidate_cover_uri {
                 season.season.cover_url.as_deref().map_or(0, str::len)
@@ -4718,14 +4719,15 @@ impl BilibiliInputResolution {
                 )
             }
             ResolvedContent::Season(season) => {
-                let episodes = if resolve_should_use_full_episode_list(input) {
+                let raw_episodes = if resolve_should_use_full_episode_list(input) {
                     &season.season.episodes
                 } else {
                     &season.selected_episodes
                 };
+                let episodes = playable_season_episodes(raw_episodes);
                 let candidates_truncated = episodes.len() > candidate_limit;
                 let candidates = episodes
-                    .iter()
+                    .into_iter()
                     .take(candidate_limit)
                     .map(|episode| {
                         let subtitle = episode
@@ -5110,6 +5112,16 @@ fn resolve_should_use_full_episode_list(input: &Input) -> bool {
         input,
         Input::Season(_) | Input::Media(_) | Input::CheeseSeason(_)
     )
+}
+
+fn playable_season_episodes(
+    episodes: &[bbdown_core::EpisodeMetadata],
+) -> Vec<&bbdown_core::EpisodeMetadata> {
+    let mut seen_epids = HashSet::new();
+    episodes
+        .iter()
+        .filter(|episode| episode.epid > 0 && episode.cid > 0 && seen_epids.insert(episode.epid))
+        .collect()
 }
 
 fn normalized_bvid(bvid: Option<&str>) -> Option<String> {
@@ -14993,5 +15005,77 @@ done
         permissions.set_mode(0o755);
         std::fs::set_permissions(&path, permissions).unwrap();
         path
+    }
+
+    #[test]
+    fn season_resolution_skips_non_playable_zero_id_section_stubs_and_deduplicates_epids() {
+        let season = bbdown_core::SeasonResolution {
+            season: bbdown_core::SeasonMetadata {
+                season_id: Some(28_747),
+                media_id: Some(28_223_043),
+                title: "凡人修仙传".to_owned(),
+                description: String::new(),
+                cover_url: None,
+                areas: Vec::new(),
+                tags: Vec::new(),
+                main_episode_count: 1,
+                episodes: vec![
+                    bbdown_core::EpisodeMetadata {
+                        index: 1,
+                        aid: 1001,
+                        bvid: Some("BV1Q541167Qg".to_owned()),
+                        cid: 2001,
+                        epid: 733_316,
+                        title: "1".to_owned(),
+                        long_title: Some("第一集".to_owned()),
+                        pub_time: None,
+                    },
+                    bbdown_core::EpisodeMetadata {
+                        index: 2,
+                        aid: 1002,
+                        bvid: Some("BV1xx411c7mD".to_owned()),
+                        cid: 0,
+                        epid: 0,
+                        title: "UP论道1".to_owned(),
+                        long_title: None,
+                        pub_time: None,
+                    },
+                    bbdown_core::EpisodeMetadata {
+                        index: 3,
+                        aid: 1003,
+                        bvid: None,
+                        cid: 0,
+                        epid: 0,
+                        title: "UP论道2".to_owned(),
+                        long_title: None,
+                        pub_time: None,
+                    },
+                    bbdown_core::EpisodeMetadata {
+                        index: 4,
+                        aid: 1001,
+                        bvid: Some("BV1Q541167Qg".to_owned()),
+                        cid: 2001,
+                        epid: 733_316,
+                        title: "duplicate".to_owned(),
+                        long_title: None,
+                        pub_time: None,
+                    },
+                ],
+                episode_groups: Vec::new(),
+            },
+            selected_episodes: Vec::new(),
+        };
+        let resolved = BilibiliInputResolution::from_resolved_content(
+            "https://www.bilibili.com/bangumi/play/ss28747".to_owned(),
+            &Input::Season(28_747),
+            ResolvedContent::Season(season),
+            MAX_BILIBILI_RESOLVE_CANDIDATE_LIMIT,
+            false,
+        )
+        .expect("season with zero-id section stubs should resolve cleanly");
+        assert_eq!(1, resolved.candidates.len());
+        assert_eq!("episode:733316", resolved.candidates[0].selection_id);
+        assert_eq!(Some(733_316), resolved.candidates[0].identity.epid);
+        assert_eq!(Some(2001), resolved.candidates[0].identity.cid);
     }
 }

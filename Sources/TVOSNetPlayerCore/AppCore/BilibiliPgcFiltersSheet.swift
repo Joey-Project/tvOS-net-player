@@ -123,12 +123,19 @@ private struct PgcFilterChoices<Value: Hashable>: View {
                 selection = option
                 dismiss()
             } label: {
-                if option == selection {
-                    Label(label(option), systemImage: "checkmark")
-                } else {
-                    Text(label(option))
+                Group {
+                    if option == selection {
+                        Label(label(option), systemImage: "checkmark")
+                    } else {
+                        Text(label(option))
+                    }
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
             }
+            #if os(macOS)
+                .buttonStyle(.plain)
+            #endif
         }
         .navigationTitle(title)
     }
