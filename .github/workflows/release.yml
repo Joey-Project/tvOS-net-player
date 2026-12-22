@@ -8,14 +8,7 @@ on:
       - 'scripts/test_package_release.py'
       - 'scripts/build.sh'
       - 'scripts/build-macos.sh'
-      - 'CacheServer/RustCacheServer/**'
       - 'TVOSNetPlayer.xcodeproj/**'
-      - 'MacOSNetPlayer/**'
-      - 'TVOSNetPlayer/**'
-      - 'Sources/**'
-      - 'Package.swift'
-      - 'Package.resolved'
-      - 'Cargo.lock'
   workflow_dispatch:
     inputs:
       publish:
@@ -26,6 +19,10 @@ on:
 
 permissions:
   contents: read
+
+concurrency:
+  group: preview-release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   package:

@@ -426,23 +426,15 @@ xcrun devicectl device install app --device "$TVOS_DEVICE_ID" build/DerivedData/
 
 ## CI
 
-`.github/workflows/ci.yml` 使用 `macos-26` runner 跑：
+`.github/workflows/ci.yml` 将校验拆分为并行的 Linux (`ubuntu-24.04`) 与 Apple (`macos-26`) jobs，并汇总到 `CI / tvOS build and tests`：
 
-```bash
-scripts/pre-commit.sh
-scripts/build.sh
-scripts/build-macos.sh
-scripts/build-cache-server.sh
-scripts/build-for-testing.sh
-scripts/test-tvos-simulator.sh
-scripts/test.sh
-scripts/test-macos.sh
-bash scripts/test-lan-playback.sh
-scripts/test-cache-server.sh
-python3 scripts/media-network-e2e.py --ci-unsigned --artifact-dir "$MEDIA_NETWORK_E2E_ARTIFACT_DIR"
-```
+- `linux-lint-and-rust` (`ubuntu-24.04`)：Python helper 回归测试、`scripts/lint-shell.sh`（`shellcheck`）、`scripts/lint-rust.sh`、`scripts/build-cache-server.sh`、`scripts/test-cache-server.sh`
+- `macos-build-and-tests` (`macos-26`)：`scripts/lint-swift-format.sh`、`scripts/build-macos.sh`、`scripts/test-macos.sh`、`bash scripts/test-lan-playback.sh`、`scripts/test-cache-server.sh`（覆盖 macOS-only Rust 测试）
+- `tvos-simulator-tests` (`macos-26`)：`scripts/build-for-testing.sh`、`scripts/test-tvos-simulator.sh`
+- `core-unit-tests` (`macos-26`)：`scripts/test.sh`
+- `media-network` (`macos-26`)：`python3 scripts/media-network-e2e.py --ci-unsigned --artifact-dir "$MEDIA_NETWORK_E2E_ARTIFACT_DIR"`
 
-其中 pre-commit 检查包括 Swift formatter/linter、Rust formatter/linter 和 shell script lint，`scripts/build-cache-server.sh` 编译 Rust LAN cache server，`scripts/build-for-testing.sh` 编译 tvOS Xcode XCTest bundle，`scripts/test-tvos-simulator.sh` 执行 tvOS app target 的 XCTest，`scripts/test.sh` 跑不依赖 simulator runtime 的 core tests，`scripts/test-macos.sh` 执行 macOS app-shell XCTest，`scripts/test-cache-server.sh` 启动真实 Rust server 并覆盖 gRPC 控制面和 HTTP Range 媒体面。CI 不做设备签名，也不需要 Apple Developer secrets。物理 Apple TV 的安装只保留在本机脚本里执行。
+CI 不做设备签名，也不需要 Apple Developer secrets。物理 Apple TV 的安装只保留在本机脚本里执行。
 
 后续设置 required checks 时，建议至少 gate：
 
