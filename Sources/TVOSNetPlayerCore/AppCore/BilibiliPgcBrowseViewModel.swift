@@ -457,6 +457,8 @@ public final class BilibiliPgcBrowseViewModel: ObservableObject {
         searchTitles = []
         searchTotal = 0
         searchErrorMessage = nil
+        isSearching = false
+        isLoadingMoreSearch = false
         hasSubmittedSearch = false
         nextSearchPage = nil
         requestedSearchPages = []

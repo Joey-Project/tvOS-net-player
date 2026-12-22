@@ -844,6 +844,23 @@ public final class BilibiliTaskViewModel: ObservableObject {
         currentTask?.isTerminalBilibiliTaskState ?? false
     }
 
+    public var currentTaskFailedOrCancelled: Bool {
+        currentTask?.isRetryableBilibiliTaskState ?? false
+    }
+
+    public var isAwaitingCurrentTaskResultsSnapshot: Bool {
+        guard let currentTask,
+            let outputSummary = currentTask.outputSummary,
+            outputSummary.resultCount > 0
+        else {
+            return false
+        }
+        if let taskResultOutputRevision, taskResultOutputRevision >= outputSummary.revision {
+            return false
+        }
+        return taskResultsErrorMessage == nil
+    }
+
     public func publishedPgcEpisodeNumber(for candidate: BilibiliResolvedCandidate) -> Int? {
         Self.explicitEpisodeNumber(for: candidate)
     }
@@ -2812,7 +2829,9 @@ public final class BilibiliTaskViewModel: ObservableObject {
     }
 
     private static func explicitEpisodeNumber(for candidate: BilibiliResolvedCandidate) -> Int? {
-        let metadata = "\(candidate.title) \(candidate.subtitle)".trimmingCharacters(in: .whitespacesAndNewlines)
+        let title = candidate.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let subtitle = candidate.subtitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let metadata = "\(title) \(subtitle)".trimmingCharacters(in: .whitespacesAndNewlines)
         let normalized = metadata.lowercased()
         let tokens = normalized.split { !$0.isLetter && !$0.isNumber }
         guard !tokens.contains("sp"),
@@ -2827,18 +2846,20 @@ public final class BilibiliTaskViewModel: ObservableObject {
             #"^\s*第\s*0*(\d+)\s*(?:话|集|話|回)"#,
             #"^\s*#?\s*0*(\d+)\s*(?:$|[.:：-])"#,
         ]
-        for pattern in patterns {
-            guard let expression = try? NSRegularExpression(pattern: pattern),
-                let match = expression.firstMatch(
-                    in: metadata,
-                    range: NSRange(metadata.startIndex..., in: metadata)
-                ),
-                let numberRange = Range(match.range(at: 1), in: metadata),
-                let number = Int(metadata[numberRange]), number > 0
-            else {
-                continue
+        for field in [title, subtitle] where !field.isEmpty {
+            for pattern in patterns {
+                guard let expression = try? NSRegularExpression(pattern: pattern),
+                    let match = expression.firstMatch(
+                        in: field,
+                        range: NSRange(field.startIndex..., in: field)
+                    ),
+                    let numberRange = Range(match.range(at: 1), in: field),
+                    let number = Int(field[numberRange]), number > 0
+                else {
+                    continue
+                }
+                return number
             }
-            return number
         }
         return nil
     }

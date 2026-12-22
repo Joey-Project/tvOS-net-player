@@ -1792,6 +1792,50 @@ final class BilibiliTaskViewModelTests: XCTestCase {
         XCTAssertTrue(pageRequests.isEmpty)
         XCTAssertNil(model.publishedPgcEpisodeNumber(for: candidates[0]))
         XCTAssertEqual(model.publishedPgcEpisodeNumber(for: candidates[1]), 7)
+        XCTAssertEqual(
+            model.publishedPgcEpisodeNumber(
+                for: BilibiliResolvedCandidate(
+                    selectionID: "ep-1",
+                    title: "1",
+                    subtitle: "第一集",
+                    sourceKind: "season_episode",
+                    contentID: "1",
+                    index: 1,
+                    durationSeconds: 0,
+                    coverURI: ""
+                )
+            ),
+            1
+        )
+        XCTAssertEqual(
+            model.publishedPgcEpisodeNumber(
+                for: BilibiliResolvedCandidate(
+                    selectionID: "ep-2",
+                    title: "2",
+                    subtitle: "Episode 2",
+                    sourceKind: "season_episode",
+                    contentID: "2",
+                    index: 2,
+                    durationSeconds: 0,
+                    coverURI: ""
+                )
+            ),
+            2
+        )
+        XCTAssertNil(
+            model.publishedPgcEpisodeNumber(
+                for: BilibiliResolvedCandidate(
+                    selectionID: "ep-sp",
+                    title: "1",
+                    subtitle: "SP 番外",
+                    sourceKind: "season_episode",
+                    contentID: "3",
+                    index: 3,
+                    durationSeconds: 0,
+                    coverURI: ""
+                )
+            )
+        )
     }
 
     func testLatestPgcEpisodeReportsBlockedTailWithoutChoosingPartialLatest() async {

@@ -206,6 +206,64 @@ struct ContentView: View {
     }
 
     var body: some View {
+        observedHomeTabView
+            .fullScreenCover(item: $activeFullscreen, onDismiss: handleFullscreenDismissal) { route in
+                fullscreenDestination(for: route)
+            }
+            .sheet(isPresented: $isLoginQRPresented) {
+                bilibiliLoginQRSheet
+            }
+            .sheet(isPresented: $isResolverSettingsPresented) {
+                if let endpoint = cacheModel.resolverSettingsEndpoint {
+                    ResolverSettingsSheet(endpoint: endpoint)
+                }
+            }
+            .sheet(
+                isPresented: $isMediaDirectorySettingsPresented,
+                onDismiss: refreshAfterMediaDirectorySettingsDismissal
+            ) {
+                if let endpoint = mediaDirectorySettingsSheetEndpoint {
+                    MediaDirectorySettingsSheet(
+                        endpoint: endpoint,
+                        startInFolderBrowser: mediaDirectoryStartsInFolderBrowser
+                    ) {
+                        _ = await cacheModel.refresh()
+                    }
+                }
+            }
+            .sheet(isPresented: $isMovieFiltersPresented) {
+                BilibiliMovieFiltersSheet(model: pgcBrowseModel) { query in
+                    Task { await pgcBrowseModel.applyMovieQuery(query) }
+                }
+            }
+            .sheet(item: $activePgcFilterKind) { kind in
+                BilibiliPgcFiltersSheet(
+                    kind: kind,
+                    title: pgcFilterSheetTitle(for: kind),
+                    model: pgcBrowseModel
+                ) { query in
+                    Task { await pgcBrowseModel.applyCatalogQuery(query, for: kind) }
+                }
+            }
+            .sheet(item: $activePgcSearchScope) { scope in
+                BilibiliPgcSearchSheet(
+                    model: pgcBrowseModel,
+                    initialScope: scope,
+                    canSelectTitle: bilibiliModel.canPreparePgcSeason && cacheModel.bilibiliPgcBrowseEndpoint != nil,
+                    isResolving: bilibiliModel.isResolving,
+                    resolutionError: pgcSeasonResolutionError,
+                    onSearchContextChanged: {
+                        failedPgcSeason = nil
+                        pgcSeasonResolutionError = nil
+                    }
+                ) { title in
+                    activePgcSearchScope = nil
+                    selectPgcTitle(title, fromSearch: true)
+                }
+            }
+    }
+
+    private var homeTabView: some View {
         TabView(selection: $selectedHomeTab) {
             animeTimetableListScreen
                 .tabItem { Label("Anime", systemImage: "calendar").accessibilityIdentifier("home-tab-anime") }
@@ -231,186 +289,157 @@ struct ContentView: View {
                 .tag(HomeTab.settings)
         }
         .preferredColorScheme(.dark)
-        .task(id: cacheModel.serverAddressText) {
-            await bilibiliModel.restoreSavedTask(serverAddressText: cacheModel.serverAddressText)
-        }
-        .onAppear {
-            pgcBrowseModel.useSupportedEndpoint(cacheModel.bilibiliPgcBrowseEndpoint)
-            if !isUITesting {
-                discoveryModel.start()
-                Task {
-                    await bilibiliLoginModel.activate(serverAddressText: cacheModel.serverAddressText)
+    }
+
+    private var observedHomeTabView: some View {
+        homeTabView
+            .task(id: cacheModel.serverAddressText) {
+                await bilibiliModel.restoreSavedTask(serverAddressText: cacheModel.serverAddressText)
+            }
+            .onAppear(perform: handleHomeAppear)
+            .onDisappear {
+                bilibiliLoginModel.deactivate()
+            }
+            .onChange(of: cacheModel.serverAddressText) { _, newValue in
+                if !isUITesting {
+                    Task {
+                        await bilibiliLoginModel.activate(serverAddressText: newValue)
+                    }
                 }
             }
-            focusedControl = cacheModel.hasServerAddress ? nil : .cacheServerField
-            if !isUITesting, cacheModel.hasServerAddress, !hasAttemptedInitialConfiguredRefresh {
-                hasAttemptedInitialConfiguredRefresh = true
-                let address = cacheModel.serverAddressText
-                Task {
-                    guard cacheModel.serverAddressText == address else { return }
-                    _ = await cacheModel.refresh()
-                }
-            }
-            if !isUITesting {
-                Task {
-                    await autoConnectDiscoveredServerIfNeeded()
-                }
-            }
-        }
-        .onDisappear {
-            bilibiliLoginModel.deactivate()
-        }
-        .onChange(of: cacheModel.serverAddressText) { _, newValue in
-            if !isUITesting {
-                Task {
-                    await bilibiliLoginModel.activate(serverAddressText: newValue)
-                }
-            }
-        }
-        .onChange(of: cacheModel.bilibiliPgcBrowseEndpoint) { _, endpoint in
-            invalidatePgcResolution()
-            pgcBrowseModel.useSupportedEndpoint(endpoint)
-            if candidateFlowEndpoint != nil, candidateFlowEndpoint != endpoint {
-                candidateFlowEndpoint = nil
-                if activeFullscreen == .bilibiliCandidates {
-                    dismissFullscreen(.bilibiliCandidates)
-                } else if activeFullscreen == .pgcEpisodes {
-                    dismissFullscreen(.pgcEpisodes)
-                }
-            }
-        }
-        .onChange(of: bilibiliLoginModel.verificationQRPayload) { _, payload in
-            isLoginQRPresented = payload != nil
-        }
-        .onChange(of: discoveryModel.discoveredServers) { _, _ in
-            if !isUITesting {
-                Task {
-                    await autoConnectDiscoveredServerIfNeeded()
-                }
-            }
-        }
-        .onChange(of: model.playbackProgressStatusRefreshRequestID) { _, _ in
-            Task {
-                await refreshPlaybackProgressStatus()
-            }
-        }
-        .onChange(of: model.loadedURL) { _, _ in
-            presentPendingPlaybackIfReady()
-        }
-        .onChange(of: model.isPlaybackPositionUnrestored) { _, _ in
-            presentPendingPlaybackIfReady()
-        }
-        .onChange(of: bilibiliModel.taskResults) { _, _ in
-            attemptPendingPgcPlayback()
-        }
-        .onChange(of: bilibiliModel.currentTask?.state) { _, _ in
-            attemptPendingPgcPlayback()
-        }
-        .onChange(of: activeFullscreen) { _, route in
-            if let route {
-                lastFullscreenRoute = route
-            }
-        }
-        .onChange(of: selectedHomeTab) { oldTab, newTab in
-            if oldTab != newTab,
-                matchesPgcTab(oldTab),
-                pgcResolutionTask != nil
-            {
+            .onChange(of: cacheModel.bilibiliPgcBrowseEndpoint) { _, endpoint in
                 invalidatePgcResolution()
-            }
-            if oldTab != newTab {
-                pendingPgcPlayback = nil
-                pgcPlaybackLaunchID = nil
-                pgcPlaybackAutoLaunchID = nil
-            }
-            if newTab == .settings, !cacheModel.hasServerAddress {
-                focusedControl = .cacheServerField
-            } else {
-                focusedControl = nil
-            }
-        }
-        .onChange(of: scenePhase) { previousPhase, phase in
-            if phase == .inactive || phase == .background {
-                model.checkpointPlayback()
-                if previousPhase == .active {
-                    needsSavedPlaybackRevalidation = true
+                pgcBrowseModel.useSupportedEndpoint(endpoint)
+                if candidateFlowEndpoint != nil, candidateFlowEndpoint != endpoint {
+                    candidateFlowEndpoint = nil
+                    if activeFullscreen == .bilibiliCandidates {
+                        dismissFullscreen(.bilibiliCandidates)
+                    } else if activeFullscreen == .pgcEpisodes {
+                        dismissFullscreen(.pgcEpisodes)
+                    }
                 }
-            } else if phase == .active, needsSavedPlaybackRevalidation {
-                needsSavedPlaybackRevalidation = false
-                let address = cacheModel.serverAddressText
+            }
+            .onChange(of: bilibiliLoginModel.verificationQRPayload) { _, payload in
+                isLoginQRPresented = payload != nil
+            }
+            .onChange(of: discoveryModel.discoveredServers) { _, _ in
+                if !isUITesting {
+                    Task {
+                        await autoConnectDiscoveredServerIfNeeded()
+                    }
+                }
+            }
+            .onChange(of: model.playbackProgressStatusRefreshRequestID) { _, _ in
                 Task {
-                    guard cacheModel.serverAddressText == address else { return }
-                    await bilibiliModel.revalidateSavedPlaybackOnActivation(serverAddressText: address)
+                    await refreshPlaybackProgressStatus()
                 }
             }
-        }
-        .fullScreenCover(item: $activeFullscreen, onDismiss: handleFullscreenDismissal) { route in
-            switch route {
-            case .cacheLibrary:
-                cacheLibraryListScreen
-            case .bilibiliCandidates:
-                bilibiliCandidatesListScreen
-            case .pgcEpisodes:
-                pgcEpisodesListScreen
-            case .bilibiliResults:
-                bilibiliResultsListScreen
-            case .player:
-                if let player = model.player {
-                    nativePlayerScreen(player)
-                } else {
-                    Color.black.ignoresSafeArea()
+            .onChange(of: model.loadedURL) { _, _ in
+                presentPendingPlaybackIfReady()
+            }
+            .onChange(of: model.isPlaybackPositionUnrestored) { _, _ in
+                presentPendingPlaybackIfReady()
+            }
+            .onChange(of: bilibiliModel.taskResults) { _, _ in
+                attemptPendingPgcPlayback()
+            }
+            .onChange(of: bilibiliModel.taskResultsErrorMessage) { _, _ in
+                attemptPendingPgcPlayback()
+            }
+            .onChange(of: bilibiliModel.isLoadingMoreTaskResults) { _, _ in
+                attemptPendingPgcPlayback()
+            }
+            .onChange(of: bilibiliModel.currentTask?.state) { _, _ in
+                attemptPendingPgcPlayback()
+            }
+            .onChange(of: activeFullscreen) { _, route in
+                if let route {
+                    lastFullscreenRoute = route
                 }
             }
-        }
-        .sheet(isPresented: $isLoginQRPresented) {
-            bilibiliLoginQRSheet
-        }
-        .sheet(isPresented: $isResolverSettingsPresented) {
-            if let endpoint = cacheModel.resolverSettingsEndpoint {
-                ResolverSettingsSheet(endpoint: endpoint)
+            .onChange(of: selectedHomeTab) { oldTab, newTab in
+                handleSelectedHomeTabChange(from: oldTab, to: newTab)
+            }
+            .onChange(of: scenePhase) { previousPhase, phase in
+                handleScenePhaseChange(from: previousPhase, to: phase)
+            }
+    }
+
+    @ViewBuilder
+    private func fullscreenDestination(for route: FullscreenRoute) -> some View {
+        switch route {
+        case .cacheLibrary:
+            cacheLibraryListScreen
+        case .bilibiliCandidates:
+            bilibiliCandidatesListScreen
+        case .pgcEpisodes:
+            pgcEpisodesListScreen
+        case .bilibiliResults:
+            bilibiliResultsListScreen
+        case .player:
+            if let player = model.player {
+                nativePlayerScreen(player)
+            } else {
+                Color.black.ignoresSafeArea()
             }
         }
-        .sheet(
-            isPresented: $isMediaDirectorySettingsPresented,
-            onDismiss: refreshAfterMediaDirectorySettingsDismissal
-        ) {
-            if let endpoint = mediaDirectorySettingsSheetEndpoint {
-                MediaDirectorySettingsSheet(
-                    endpoint: endpoint,
-                    startInFolderBrowser: mediaDirectoryStartsInFolderBrowser
-                ) {
-                    _ = await cacheModel.refresh()
-                }
+    }
+
+    private func handleHomeAppear() {
+        pgcBrowseModel.useSupportedEndpoint(cacheModel.bilibiliPgcBrowseEndpoint)
+        if !isUITesting {
+            discoveryModel.start()
+            Task {
+                await bilibiliLoginModel.activate(serverAddressText: cacheModel.serverAddressText)
             }
         }
-        .sheet(isPresented: $isMovieFiltersPresented) {
-            BilibiliMovieFiltersSheet(model: pgcBrowseModel) { query in
-                Task { await pgcBrowseModel.applyMovieQuery(query) }
+        focusedControl = cacheModel.hasServerAddress ? nil : .cacheServerField
+        if !isUITesting, cacheModel.hasServerAddress, !hasAttemptedInitialConfiguredRefresh {
+            hasAttemptedInitialConfiguredRefresh = true
+            let address = cacheModel.serverAddressText
+            Task {
+                guard cacheModel.serverAddressText == address else { return }
+                _ = await cacheModel.refresh()
             }
         }
-        .sheet(item: $activePgcFilterKind) { kind in
-            BilibiliPgcFiltersSheet(
-                kind: kind,
-                title: pgcFilterSheetTitle(for: kind),
-                model: pgcBrowseModel
-            ) { query in
-                Task { await pgcBrowseModel.applyCatalogQuery(query, for: kind) }
+        if !isUITesting {
+            Task {
+                await autoConnectDiscoveredServerIfNeeded()
             }
         }
-        .sheet(item: $activePgcSearchScope) { scope in
-            BilibiliPgcSearchSheet(
-                model: pgcBrowseModel,
-                initialScope: scope,
-                canSelectTitle: bilibiliModel.canPreparePgcSeason && cacheModel.bilibiliPgcBrowseEndpoint != nil,
-                isResolving: bilibiliModel.isResolving,
-                resolutionError: pgcSeasonResolutionError,
-                onSearchContextChanged: {
-                    failedPgcSeason = nil
-                    pgcSeasonResolutionError = nil
-                }
-            ) { title in
-                activePgcSearchScope = nil
-                selectPgcTitle(title, fromSearch: true)
+    }
+
+    private func handleSelectedHomeTabChange(from oldTab: HomeTab, to newTab: HomeTab) {
+        if oldTab != newTab,
+            matchesPgcTab(oldTab),
+            pgcResolutionTask != nil
+        {
+            invalidatePgcResolution()
+        }
+        if oldTab != newTab {
+            pendingPgcPlayback = nil
+            pgcPlaybackLaunchID = nil
+            pgcPlaybackAutoLaunchID = nil
+        }
+        if newTab == .settings, !cacheModel.hasServerAddress {
+            focusedControl = .cacheServerField
+        } else {
+            focusedControl = nil
+        }
+    }
+
+    private func handleScenePhaseChange(from previousPhase: ScenePhase, to phase: ScenePhase) {
+        if phase == .inactive || phase == .background {
+            model.checkpointPlayback()
+            if previousPhase == .active {
+                needsSavedPlaybackRevalidation = true
+            }
+        } else if phase == .active, needsSavedPlaybackRevalidation {
+            needsSavedPlaybackRevalidation = false
+            let address = cacheModel.serverAddressText
+            Task {
+                guard cacheModel.serverAddressText == address else { return }
+                await bilibiliModel.revalidateSavedPlaybackOnActivation(serverAddressText: address)
             }
         }
     }
@@ -2979,10 +3008,21 @@ struct ContentView: View {
             return
         }
 
-        if bilibiliModel.currentTaskIsTerminal {
+        if bilibiliModel.currentTaskFailedOrCancelled {
             pendingPgcPlayback = nil
             pgcPlaybackAutoLaunchID = nil
             pgcPlaybackErrorMessage = bilibiliModel.errorMessage ?? bilibiliModel.statusMessage
+            return
+        }
+
+        if bilibiliModel.currentTaskIsTerminal {
+            if bilibiliModel.isAwaitingCurrentTaskResultsSnapshot {
+                return
+            }
+            pendingPgcPlayback = nil
+            pgcPlaybackAutoLaunchID = nil
+            pgcPlaybackErrorMessage =
+                bilibiliModel.taskResultsErrorMessage ?? bilibiliModel.errorMessage ?? bilibiliModel.statusMessage
         }
     }
 

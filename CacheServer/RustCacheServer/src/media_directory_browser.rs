@@ -221,7 +221,12 @@ fn list_child_directory_names(
             libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
         ) {
             Ok(child) => child,
-            Err(error) if is_missing_or_non_directory(&error) => continue,
+            Err(error)
+                if is_missing_or_non_directory(&error)
+                    || error.kind() == io::ErrorKind::PermissionDenied =>
+            {
+                continue;
+            }
             Err(error) => return Err(error),
         };
         if !entry_still_names_open_directory(directory.as_raw_fd(), &child_name, &child)? {
@@ -456,6 +461,51 @@ mod tests {
                 100,
             )
             .is_err()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn skips_unreadable_child_directories_while_listing_accessible_siblings() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Root ignores POSIX mode 0o000 permissions.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let accessible = root.join("accessible");
+        let unreadable = root.join("blocked");
+        std::fs::create_dir(&accessible).unwrap();
+        std::fs::create_dir(&unreadable).unwrap();
+        std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let result = list_immediate_directories(
+            std::slice::from_ref(&root),
+            root.to_str().unwrap(),
+            "",
+            100,
+        );
+        let parent_error = list_immediate_directories(
+            std::slice::from_ref(&root),
+            unreadable.to_str().unwrap(),
+            "",
+            100,
+        );
+        std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let (children, _) = result.expect("listing parent should skip unreadable child");
+        assert_eq!(
+            children
+                .iter()
+                .map(|child| child.name.as_str())
+                .collect::<Vec<_>>(),
+            ["accessible"]
+        );
+        assert!(
+            matches!(parent_error, Err(error) if error.kind() == io::ErrorKind::PermissionDenied),
+            "directly opening an unreadable parent must still fail with PermissionDenied"
         );
     }
 }

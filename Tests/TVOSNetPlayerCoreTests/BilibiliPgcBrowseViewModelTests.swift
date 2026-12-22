@@ -403,6 +403,49 @@ final class BilibiliPgcBrowseViewModelTests: XCTestCase {
         XCTAssertTrue(model.searchTitles.isEmpty)
         XCTAssertFalse(model.hasSubmittedSearch)
     }
+
+    func testReplacingInFlightSearchResetsLoadingFlagsAndAppliesNewResults() async throws {
+        let endpoint = try XCTUnwrap(CacheServerEndpoint.normalized(from: "cache.local"))
+        let client = FakePgcBrowseClient(
+            searchPages: [
+                "all:1:first": [
+                    .success(
+                        BilibiliPgcSearchPage(
+                            titles: [.init(seasonID: 1001, title: "Stale First", subtitle: "番剧", seasonType: 1)],
+                            nextPage: nil,
+                            total: 1
+                        )
+                    )
+                ],
+                "all:1:second": [
+                    .success(
+                        BilibiliPgcSearchPage(
+                            titles: [.init(seasonID: 1002, title: "Fresh Second", subtitle: "纪录片", seasonType: 3)],
+                            nextPage: nil,
+                            total: 1
+                        )
+                    )
+                ],
+            ],
+            suspendedSearchKeys: ["all:1:first"]
+        )
+
+        let model = BilibiliPgcBrowseViewModel(clientFactory: { _ in client })
+        model.useSupportedEndpoint(endpoint)
+        let firstTask = Task { await model.submitSearch(keyword: "first", scope: .all) }
+        await client.waitForSearchRequest("all:1:first")
+        XCTAssertTrue(model.isSearching)
+
+        await model.submitSearch(keyword: "second", scope: .all)
+        XCTAssertEqual(model.searchTitles.map(\.seasonID), [1002])
+        XCTAssertFalse(model.isSearching)
+        XCTAssertFalse(model.isLoadingMoreSearch)
+
+        await client.releaseSearchRequest("all:1:first")
+        await firstTask.value
+        XCTAssertEqual(model.searchTitles.map(\.seasonID), [1002])
+        XCTAssertFalse(model.isSearching)
+    }
 }
 
 private enum FakePgcBrowseError: Error, Sendable {
@@ -419,6 +462,10 @@ private actor FakePgcBrowseClient: CacheControlClient {
     private let catalogFilters: [BilibiliPgcIndexKind: BilibiliPgcIndexFilters]
     private var catalogPages: [String: [Result<BilibiliPgcIndexPage, FakePgcBrowseError>]]
     private var searchPages: [String: [Result<BilibiliPgcSearchPage, FakePgcBrowseError>]]
+    private let suspendedSearchKeys: Set<String>
+    private var startedSearchKeys: Set<String> = []
+    private var searchStartWaiters: [String: [CheckedContinuation<Void, Never>]] = [:]
+    private var searchResponseContinuations: [String: CheckedContinuation<BilibiliPgcSearchPage, Error>] = [:]
     private var animeRequestStarted = false
     private var animeStartWaiters: [CheckedContinuation<Void, Never>] = []
     private var animeResponseContinuation: CheckedContinuation<[BilibiliAnimeTimetableDay], Error>?
@@ -436,7 +483,8 @@ private actor FakePgcBrowseClient: CacheControlClient {
         suspendedMovieQueries: Set<String> = [],
         catalogFilters: [BilibiliPgcIndexKind: BilibiliPgcIndexFilters] = [:],
         catalogPages: [String: [Result<BilibiliPgcIndexPage, FakePgcBrowseError>]] = [:],
-        searchPages: [String: [Result<BilibiliPgcSearchPage, FakePgcBrowseError>]] = [:]
+        searchPages: [String: [Result<BilibiliPgcSearchPage, FakePgcBrowseError>]] = [:],
+        suspendedSearchKeys: Set<String> = []
     ) {
         self.animeDays = animeDays
         self.moviePages = moviePages
@@ -446,6 +494,7 @@ private actor FakePgcBrowseClient: CacheControlClient {
         self.catalogFilters = catalogFilters
         self.catalogPages = catalogPages
         self.searchPages = searchPages
+        self.suspendedSearchKeys = suspendedSearchKeys
     }
 
     func getServerInfo() async throws -> CacheServerSummary {
@@ -518,12 +567,38 @@ private actor FakePgcBrowseClient: CacheControlClient {
         page: UInt32
     ) async throws -> BilibiliPgcSearchPage {
         let key = "\(scope.rawValue):\(page):\(keyword)"
+        startedSearchKeys.insert(key)
+        let waiters = searchStartWaiters.removeValue(forKey: key) ?? []
+        waiters.forEach { $0.resume() }
+        if suspendedSearchKeys.contains(key) {
+            return try await withCheckedThrowingContinuation { continuation in
+                searchResponseContinuations[key] = continuation
+            }
+        }
+        return try takeSearchPageResponse(key)
+    }
+
+    private func takeSearchPageResponse(_ key: String) throws -> BilibiliPgcSearchPage {
         guard var responses = searchPages[key], !responses.isEmpty else {
             throw FakePgcBrowseError.unexpectedCall
         }
         let response = responses.removeFirst()
         searchPages[key] = responses
         return try response.get()
+    }
+
+    func waitForSearchRequest(_ key: String) async {
+        guard !startedSearchKeys.contains(key) else { return }
+        await withCheckedContinuation { searchStartWaiters[key, default: []].append($0) }
+    }
+
+    func releaseSearchRequest(_ key: String) {
+        guard let continuation = searchResponseContinuations.removeValue(forKey: key) else { return }
+        do {
+            continuation.resume(returning: try takeSearchPageResponse(key))
+        } catch {
+            continuation.resume(throwing: error)
+        }
     }
 
     private func takeMoviePageResponse(_ page: UInt32) throws -> BilibiliMoviePage {
