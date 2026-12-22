@@ -860,6 +860,7 @@ impl TestServer {
         .await
     }
 
+    #[cfg(target_os = "macos")]
     async fn start_with_import_extension_override(root: PathBuf, extensions: Vec<String>) -> Self {
         Self::start_with_import_override("127.0.0.1", vec![root], Vec::new(), Some(extensions))
             .await

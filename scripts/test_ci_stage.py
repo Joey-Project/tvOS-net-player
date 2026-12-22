@@ -511,14 +511,9 @@ class WorkflowTests(IsolatedEnvironmentTests):
                          for stage, command in macos_commands]
         self.assertEqual(macos_offsets, sorted(macos_offsets))
 
-        tvos_commands = (
-            ("tvos-test-build", "scripts/build-for-testing.sh"),
-            ("tvos-tests", "scripts/test-tvos-simulator.sh"),
-        )
-        tvos_offsets = [tvos.index(f"run: python3 scripts/ci-stage.py --stage {stage} -- {command}\n")
-                        for stage, command in tvos_commands]
-        self.assertEqual(tvos_offsets, sorted(tvos_offsets))
+        self.assertIn("run: python3 scripts/ci-stage.py --stage tvos-tests -- scripts/test-tvos-simulator.sh\n", tvos)
         self.assertNotIn("scripts/build.sh", tvos)
+        self.assertNotIn("scripts/build-for-testing.sh", tvos)
 
         self.assertEqual(core.count("run: python3 scripts/ci-stage.py --stage core-tests -- scripts/test.sh\n"), 1)
 

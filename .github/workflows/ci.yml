@@ -265,10 +265,7 @@ jobs:
             xcodebuild -showsdks
           '
 
-      - name: Build tvOS simulator app and XCTest bundle
-        run: python3 scripts/ci-stage.py --stage tvos-test-build -- scripts/build-for-testing.sh
-
-      - name: Run tvOS XCTest target
+      - name: Build and run tvOS XCTest target
         run: python3 scripts/ci-stage.py --stage tvos-tests -- scripts/test-tvos-simulator.sh
 
       - name: Summarize bounded tvOS CI diagnostics
@@ -285,8 +282,6 @@ jobs:
           path: |
             ${{ env.CI_STAGE_ARTIFACT_DIR }}/toolchain-apple.log
             ${{ env.CI_STAGE_ARTIFACT_DIR }}/toolchain-apple.json
-            ${{ env.CI_STAGE_ARTIFACT_DIR }}/tvos-test-build.log
-            ${{ env.CI_STAGE_ARTIFACT_DIR }}/tvos-test-build.json
             ${{ env.CI_STAGE_ARTIFACT_DIR }}/tvos-tests.log
             ${{ env.CI_STAGE_ARTIFACT_DIR }}/tvos-tests.json
             ${{ env.CI_STAGE_ARTIFACT_DIR }}/summary.json

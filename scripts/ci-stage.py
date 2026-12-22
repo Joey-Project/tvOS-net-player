@@ -26,13 +26,13 @@ MACOS_STAGES = (
     "macos-build", "macos-tests", "lan-probe", "macos-rust-tests",
 )
 TVOS_STAGES = (
-    "toolchain-apple", "tvos-test-build", "tvos-tests",
+    "toolchain-apple", "tvos-tests",
 )
 CORE_STAGES = ("core-tests",)
 STAGES = (
     "toolchain-apple", "toolchain-rust", "helper-regressions",
     "shell-lint", "swift-lint", "rust-lint",
-    "macos-build", "rust-build", "tvos-test-build", "tvos-tests",
+    "macos-build", "rust-build", "tvos-tests",
     "core-tests", "macos-tests", "lan-probe", "rust-tests", "macos-rust-tests",
 )
 SUMMARY_GROUPS = {

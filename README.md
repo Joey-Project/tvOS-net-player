@@ -430,7 +430,7 @@ xcrun devicectl device install app --device "$TVOS_DEVICE_ID" build/DerivedData/
 
 - `linux-lint-and-rust` (`ubuntu-24.04`)：Python helper 回归测试、`scripts/lint-shell.sh`（`shellcheck`）、`scripts/lint-rust.sh`、`scripts/build-cache-server.sh`、`scripts/test-cache-server.sh`
 - `macos-build-and-tests` (`macos-26`)：`scripts/lint-swift-format.sh`、`scripts/build-macos.sh`、`scripts/test-macos.sh`、`bash scripts/test-lan-playback.sh`、`scripts/test-cache-server.sh`（覆盖 macOS-only Rust 测试）
-- `tvos-simulator-tests` (`macos-26`)：`scripts/build-for-testing.sh`、`scripts/test-tvos-simulator.sh`
+- `tvos-simulator-tests` (`macos-26`)：`scripts/test-tvos-simulator.sh`
 - `core-unit-tests` (`macos-26`)：`scripts/test.sh`
 - `media-network` (`macos-26`)：`python3 scripts/media-network-e2e.py --ci-unsigned --artifact-dir "$MEDIA_NETWORK_E2E_ARTIFACT_DIR"`
 
