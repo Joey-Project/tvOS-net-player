@@ -175,6 +175,7 @@ struct ContentView: View {
 
     private struct PendingPgcPlayback {
         let launchID: UUID
+        let title: BilibiliPgcTitle
         let taskID: String
         let candidateSelectionID: String
         let endpoint: CacheServerEndpoint
@@ -206,31 +207,7 @@ struct ContentView: View {
     }
 
     var body: some View {
-        observedHomeTabView
-            .fullScreenCover(item: $activeFullscreen, onDismiss: handleFullscreenDismissal) { route in
-                fullscreenDestination(for: route)
-            }
-            .sheet(isPresented: $isLoginQRPresented) {
-                bilibiliLoginQRSheet
-            }
-            .sheet(isPresented: $isResolverSettingsPresented) {
-                if let endpoint = cacheModel.resolverSettingsEndpoint {
-                    ResolverSettingsSheet(endpoint: endpoint)
-                }
-            }
-            .sheet(
-                isPresented: $isMediaDirectorySettingsPresented,
-                onDismiss: refreshAfterMediaDirectorySettingsDismissal
-            ) {
-                if let endpoint = mediaDirectorySettingsSheetEndpoint {
-                    MediaDirectorySettingsSheet(
-                        endpoint: endpoint,
-                        startInFolderBrowser: mediaDirectoryStartsInFolderBrowser
-                    ) {
-                        _ = await cacheModel.refresh()
-                    }
-                }
-            }
+        settingsSheetsHomeTabView
             .sheet(isPresented: $isMovieFiltersPresented) {
                 BilibiliMovieFiltersSheet(model: pgcBrowseModel) { query in
                     Task { await pgcBrowseModel.applyMovieQuery(query) }
@@ -263,6 +240,34 @@ struct ContentView: View {
             }
     }
 
+    private var settingsSheetsHomeTabView: some View {
+        navigationObservedHomeTabView
+            .fullScreenCover(item: $activeFullscreen, onDismiss: handleFullscreenDismissal) { route in
+                fullscreenDestination(for: route)
+            }
+            .sheet(isPresented: $isLoginQRPresented) {
+                bilibiliLoginQRSheet
+            }
+            .sheet(isPresented: $isResolverSettingsPresented) {
+                if let endpoint = cacheModel.resolverSettingsEndpoint {
+                    ResolverSettingsSheet(endpoint: endpoint)
+                }
+            }
+            .sheet(
+                isPresented: $isMediaDirectorySettingsPresented,
+                onDismiss: refreshAfterMediaDirectorySettingsDismissal
+            ) {
+                if let endpoint = mediaDirectorySettingsSheetEndpoint {
+                    MediaDirectorySettingsSheet(
+                        endpoint: endpoint,
+                        startInFolderBrowser: mediaDirectoryStartsInFolderBrowser
+                    ) {
+                        _ = await cacheModel.refresh()
+                    }
+                }
+            }
+    }
+
     private var homeTabView: some View {
         TabView(selection: $selectedHomeTab) {
             animeTimetableListScreen
@@ -291,7 +296,7 @@ struct ContentView: View {
         .preferredColorScheme(.dark)
     }
 
-    private var observedHomeTabView: some View {
+    private var serverObservedHomeTabView: some View {
         homeTabView
             .task(id: cacheModel.serverAddressText) {
                 await bilibiliModel.restoreSavedTask(serverAddressText: cacheModel.serverAddressText)
@@ -308,20 +313,15 @@ struct ContentView: View {
                 }
             }
             .onChange(of: cacheModel.bilibiliPgcBrowseEndpoint) { _, endpoint in
-                invalidatePgcResolution()
-                pgcBrowseModel.useSupportedEndpoint(endpoint)
-                if candidateFlowEndpoint != nil, candidateFlowEndpoint != endpoint {
-                    candidateFlowEndpoint = nil
-                    if activeFullscreen == .bilibiliCandidates {
-                        dismissFullscreen(.bilibiliCandidates)
-                    } else if activeFullscreen == .pgcEpisodes {
-                        dismissFullscreen(.pgcEpisodes)
-                    }
-                }
+                handlePgcBrowseEndpointChange(endpoint)
             }
             .onChange(of: bilibiliLoginModel.verificationQRPayload) { _, payload in
                 isLoginQRPresented = payload != nil
             }
+    }
+
+    private var playbackObservedHomeTabView: some View {
+        serverObservedHomeTabView
             .onChange(of: discoveryModel.discoveredServers) { _, _ in
                 if !isUITesting {
                     Task {
@@ -340,6 +340,10 @@ struct ContentView: View {
             .onChange(of: model.isPlaybackPositionUnrestored) { _, _ in
                 presentPendingPlaybackIfReady()
             }
+    }
+
+    private var taskObservedHomeTabView: some View {
+        playbackObservedHomeTabView
             .onChange(of: bilibiliModel.taskResults) { _, _ in
                 attemptPendingPgcPlayback()
             }
@@ -352,6 +356,10 @@ struct ContentView: View {
             .onChange(of: bilibiliModel.currentTask?.state) { _, _ in
                 attemptPendingPgcPlayback()
             }
+    }
+
+    private var navigationObservedHomeTabView: some View {
+        taskObservedHomeTabView
             .onChange(of: activeFullscreen) { _, route in
                 if let route {
                     lastFullscreenRoute = route
@@ -363,6 +371,19 @@ struct ContentView: View {
             .onChange(of: scenePhase) { previousPhase, phase in
                 handleScenePhaseChange(from: previousPhase, to: phase)
             }
+    }
+
+    private func handlePgcBrowseEndpointChange(_ endpoint: CacheServerEndpoint?) {
+        invalidatePgcResolution()
+        pgcBrowseModel.useSupportedEndpoint(endpoint)
+        if candidateFlowEndpoint != nil, candidateFlowEndpoint != endpoint {
+            candidateFlowEndpoint = nil
+            if activeFullscreen == .bilibiliCandidates {
+                dismissFullscreen(.bilibiliCandidates)
+            } else if activeFullscreen == .pgcEpisodes {
+                dismissFullscreen(.pgcEpisodes)
+            }
+        }
     }
 
     @ViewBuilder
@@ -1051,6 +1072,7 @@ struct ContentView: View {
 
         pendingPgcPlayback = PendingPgcPlayback(
             launchID: requestID,
+            title: title,
             taskID: target.taskID,
             candidateSelectionID: target.candidateSelectionID,
             endpoint: endpoint,
@@ -3009,9 +3031,10 @@ struct ContentView: View {
         }
 
         if bilibiliModel.currentTaskFailedOrCancelled {
-            pendingPgcPlayback = nil
-            pgcPlaybackAutoLaunchID = nil
-            pgcPlaybackErrorMessage = bilibiliModel.errorMessage ?? bilibiliModel.statusMessage
+            recordPendingPgcPlaybackFailure(
+                pending,
+                message: bilibiliModel.errorMessage ?? bilibiliModel.statusMessage
+            )
             return
         }
 
@@ -3019,10 +3042,23 @@ struct ContentView: View {
             if bilibiliModel.isAwaitingCurrentTaskResultsSnapshot {
                 return
             }
-            pendingPgcPlayback = nil
-            pgcPlaybackAutoLaunchID = nil
-            pgcPlaybackErrorMessage =
-                bilibiliModel.taskResultsErrorMessage ?? bilibiliModel.errorMessage ?? bilibiliModel.statusMessage
+            recordPendingPgcPlaybackFailure(
+                pending,
+                message: bilibiliModel.taskResultsErrorMessage
+                    ?? bilibiliModel.errorMessage
+                    ?? bilibiliModel.statusMessage
+            )
+        }
+    }
+
+    private func recordPendingPgcPlaybackFailure(_ pending: PendingPgcPlayback, message: String) {
+        pendingPgcPlayback = nil
+        pgcPlaybackAutoLaunchID = nil
+        if pending.expectsEpisodePage {
+            pgcPlaybackErrorMessage = message
+        } else {
+            failedPgcSeason = pending.title
+            pgcSeasonResolutionError = message
         }
     }
 
