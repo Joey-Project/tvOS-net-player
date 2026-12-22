@@ -1630,7 +1630,8 @@ struct ContentView: View {
             }
         }
         .task(id: cacheModel.bilibiliPgcCatalogEndpoint) {
-            await pgcBrowseModel.loadCatalog(.documentary, using: cacheModel.bilibiliPgcCatalogEndpoint)
+            guard let endpoint = cacheModel.bilibiliPgcCatalogEndpoint else { return }
+            await pgcBrowseModel.loadCatalog(.documentary, using: endpoint)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color.black.ignoresSafeArea())
