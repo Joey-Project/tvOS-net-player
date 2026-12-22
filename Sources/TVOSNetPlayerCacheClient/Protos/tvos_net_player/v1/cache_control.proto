@@ -32,6 +32,10 @@ service TaskService {
   // Public catalog metadata only. Browsing never starts a media task.
   rpc GetBilibiliAnimeTimetable(GetBilibiliAnimeTimetableRequest) returns (BilibiliAnimeTimetable);
   rpc ListBilibiliMovies(ListBilibiliMoviesRequest) returns (BilibiliMoviePage);
+  rpc GetBilibiliMovieFilters(GetBilibiliMovieFiltersRequest) returns (BilibiliMovieFilters);
+  rpc ListBilibiliPgcIndex(ListBilibiliPgcIndexRequest) returns (BilibiliPgcIndexPage);
+  rpc GetBilibiliPgcIndexFilters(GetBilibiliPgcIndexFiltersRequest) returns (BilibiliPgcIndexFilters);
+  rpc SearchBilibiliPgc(SearchBilibiliPgcRequest) returns (BilibiliPgcSearchPage);
   rpc ResolveBilibiliInput(ResolveBilibiliInputRequest) returns (BilibiliResolveResult);
   rpc StartBilibiliResolution(StartBilibiliResolutionRequest) returns (BilibiliResolutionPage);
   rpc ListBilibiliResolutionCandidates(ListBilibiliResolutionCandidatesRequest) returns (BilibiliResolutionPage);
@@ -49,6 +53,7 @@ service CacheService {
   rpc ListCacheRoots(ListCacheRootsRequest) returns (ListCacheRootsResponse);
   rpc GetMediaDirectorySettings(GetMediaDirectorySettingsRequest) returns (MediaDirectorySettingsSnapshot);
   rpc UpdateMediaDirectorySettings(UpdateMediaDirectorySettingsRequest) returns (MediaDirectorySettingsSnapshot);
+  rpc ListMediaDirectoryChildren(ListMediaDirectoryChildrenRequest) returns (ListMediaDirectoryChildrenResponse);
   rpc GetHlsCacheStatus(GetHlsCacheStatusRequest) returns (HlsCacheStatus);
   // Returns bounded cache-readability and recent measured-origin evidence for
   // one exact registered HLS variant/window. This is a snapshot, not a lease
@@ -104,6 +109,9 @@ enum ServerCapability {
   SERVER_CAPABILITY_HLS_PLAYBACK_READER_BINDING = 22;
   SERVER_CAPABILITY_MEDIA_DIRECTORY_SETTINGS = 23;
   SERVER_CAPABILITY_BILIBILI_PGC_BROWSE = 24;
+  SERVER_CAPABILITY_MEDIA_DIRECTORY_FOLDER_BROWSING = 25;
+  SERVER_CAPABILITY_BILIBILI_PGC_CATALOG = 26;
+  SERVER_CAPABILITY_BILIBILI_PGC_SEARCH = 27;
 }
 
 message GetBilibiliAnimeTimetableRequest {}
@@ -111,6 +119,30 @@ message GetBilibiliAnimeTimetableRequest {}
 message ListBilibiliMoviesRequest {
   // Zero selects page one. The server controls page size.
   uint32 page = 1;
+  string area = 2;
+  string genre = 3;
+  string release_date = 4;
+  BilibiliMovieOrder order = 5;
+}
+
+enum BilibiliMovieOrder {
+  BILIBILI_MOVIE_ORDER_POPULAR = 0;
+  BILIBILI_MOVIE_ORDER_RECENTLY_UPDATED = 1;
+  BILIBILI_MOVIE_ORDER_SCORE = 2;
+  BILIBILI_MOVIE_ORDER_RELEASE_DATE = 3;
+}
+
+message GetBilibiliMovieFiltersRequest {}
+
+message BilibiliMovieFilterOption {
+  string value = 1;
+  string label = 2;
+}
+
+message BilibiliMovieFilters {
+  repeated BilibiliMovieFilterOption areas = 1;
+  repeated BilibiliMovieFilterOption genres = 2;
+  repeated BilibiliMovieFilterOption release_dates = 3;
 }
 
 // Select the season using the existing Bilibili resolution V2 flow.
@@ -118,6 +150,94 @@ message BilibiliPgcTitle {
   uint64 season_id = 1;
   string title = 2;
   string subtitle = 3;
+  // A specific published timetable entry, not the first episode of a season.
+  uint64 episode_id = 4;
+  // Optional upstream PGC season type (1=Anime, 2=Movie, 3=Documentary, 4=Guochuang, 5=TV, 7=Variety).
+  uint32 season_type = 5;
+}
+
+enum BilibiliPgcIndexKind {
+  BILIBILI_PGC_INDEX_KIND_UNSPECIFIED = 0;
+  BILIBILI_PGC_INDEX_KIND_ANIME = 1;
+  BILIBILI_PGC_INDEX_KIND_MOVIE = 2;
+  BILIBILI_PGC_INDEX_KIND_DOCUMENTARY = 3;
+  BILIBILI_PGC_INDEX_KIND_GUOCHUANG = 4;
+}
+
+enum BilibiliPgcIndexOrder {
+  BILIBILI_PGC_INDEX_ORDER_POPULAR = 0;
+  BILIBILI_PGC_INDEX_ORDER_RECENTLY_UPDATED = 1;
+  BILIBILI_PGC_INDEX_ORDER_SCORE = 2;
+  BILIBILI_PGC_INDEX_ORDER_RELEASE_DATE = 3;
+  BILIBILI_PGC_INDEX_ORDER_START_DATE = 4;
+  BILIBILI_PGC_INDEX_ORDER_FOLLOW = 5;
+  BILIBILI_PGC_INDEX_ORDER_DANMAKU = 6;
+}
+
+message BilibiliPgcFilterSelection {
+  string field = 1;
+  string value = 2;
+}
+
+message ListBilibiliPgcIndexRequest {
+  BilibiliPgcIndexKind kind = 1;
+  // Zero selects page one. The server controls page size.
+  uint32 page = 2;
+  BilibiliPgcIndexOrder order = 3;
+  repeated BilibiliPgcFilterSelection filters = 4;
+}
+
+message BilibiliPgcIndexPage {
+  repeated BilibiliPgcTitle titles = 1;
+  // Zero indicates there is no further page.
+  uint32 next_page = 2;
+}
+
+message GetBilibiliPgcIndexFiltersRequest {
+  BilibiliPgcIndexKind kind = 1;
+}
+
+message BilibiliPgcFilterOption {
+  string value = 1;
+  string label = 2;
+}
+
+message BilibiliPgcFilterGroup {
+  string field = 1;
+  string label = 2;
+  repeated BilibiliPgcFilterOption options = 3;
+}
+
+message BilibiliPgcOrderOption {
+  BilibiliPgcIndexOrder order = 1;
+  string label = 2;
+}
+
+message BilibiliPgcIndexFilters {
+  repeated BilibiliPgcFilterGroup groups = 1;
+  repeated BilibiliPgcOrderOption orders = 2;
+}
+
+enum BilibiliPgcSearchScope {
+  BILIBILI_PGC_SEARCH_SCOPE_ALL = 0;
+  BILIBILI_PGC_SEARCH_SCOPE_ANIME = 1;
+  BILIBILI_PGC_SEARCH_SCOPE_MOVIE = 2;
+  BILIBILI_PGC_SEARCH_SCOPE_DOCUMENTARY = 3;
+  BILIBILI_PGC_SEARCH_SCOPE_FILM_AND_TV = 4;
+}
+
+message SearchBilibiliPgcRequest {
+  string keyword = 1;
+  BilibiliPgcSearchScope scope = 2;
+  // Zero selects page one.
+  uint32 page = 3;
+}
+
+message BilibiliPgcSearchPage {
+  repeated BilibiliPgcTitle titles = 1;
+  // Zero indicates there is no further page.
+  uint32 next_page = 2;
+  uint64 total = 3;
 }
 
 message BilibiliAnimeTimetableDay {
@@ -148,6 +268,22 @@ message MediaDirectorySettingsSnapshot {
 message UpdateMediaDirectorySettingsRequest {
   uint64 expected_revision = 1;
   repeated string directories = 2;
+}
+
+message ListMediaDirectoryChildrenRequest {
+  string path = 1;
+  string after_name = 2;
+  uint32 page_size = 3;
+}
+
+message MediaDirectoryChild {
+  string name = 1;
+  string path = 2;
+}
+
+message ListMediaDirectoryChildrenResponse {
+  repeated MediaDirectoryChild directories = 1;
+  string next_after_name = 2;
 }
 
 message GetResolverSettingsRequest {}

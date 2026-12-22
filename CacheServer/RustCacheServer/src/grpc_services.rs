@@ -75,15 +75,16 @@ use crate::{
         LibraryItem, LibrarySource, ListBilibiliCredentialProfilesRequest,
         ListBilibiliCredentialProfilesResponse, ListBilibiliMoviesRequest,
         ListBilibiliResolutionCandidatesRequest, ListCacheRootsRequest, ListCacheRootsResponse,
-        ListLibraryItemsRequest, ListLibraryItemsResponse, ListTaskResultsRequest,
-        ListTaskResultsResponse, MediaDirectorySettingsSnapshot, OpenHlsPlaybackContextRequest,
-        PageInfo, PlaybackProgressIntent as ProtoPlaybackProgressIntent, PlaybackProtocol,
-        PlaybackSource, ReportPlaybackProgressRequest, ReportPlaybackProgressResponse,
-        RescanLibraryRequest, RescanLibraryResponse, ResolveBilibiliInputRequest,
-        ResolverCustomEndpoint, ResolverEndpoint,
-        ResolverSettingsSnapshot as ProtoResolverSettingsSnapshot, ServerCapability, ServerInfo,
-        StartBilibiliLoginSessionRequest, StartBilibiliResolutionRequest, Task, TaskEvent,
-        TaskKind, TaskState, UpdateHlsPlaybackContextRequest, UpdateMediaDirectorySettingsRequest,
+        ListLibraryItemsRequest, ListLibraryItemsResponse, ListMediaDirectoryChildrenRequest,
+        ListMediaDirectoryChildrenResponse, ListTaskResultsRequest, ListTaskResultsResponse,
+        MediaDirectorySettingsSnapshot, OpenHlsPlaybackContextRequest, PageInfo,
+        PlaybackProgressIntent as ProtoPlaybackProgressIntent, PlaybackProtocol, PlaybackSource,
+        ReportPlaybackProgressRequest, ReportPlaybackProgressResponse, RescanLibraryRequest,
+        RescanLibraryResponse, ResolveBilibiliInputRequest, ResolverCustomEndpoint,
+        ResolverEndpoint, ResolverSettingsSnapshot as ProtoResolverSettingsSnapshot,
+        ServerCapability, ServerInfo, StartBilibiliLoginSessionRequest,
+        StartBilibiliResolutionRequest, Task, TaskEvent, TaskKind, TaskState,
+        UpdateHlsPlaybackContextRequest, UpdateMediaDirectorySettingsRequest,
         UpdateResolverSettingsRequest, WatchTasksRequest, cache_service_server::CacheService,
         library_service_server::LibraryService, server_service_server::ServerService,
         task_service_server::TaskService,
@@ -170,9 +171,18 @@ const RESOLVER_SETTINGS_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 fn pgc_browse_status(error: PgcBrowseError) -> Status {
     match error {
         PgcBrowseError::InvalidPage => {
-            Status::invalid_argument("Movie catalog page must be between 0 and 1000.")
+            Status::invalid_argument("PGC catalog page is out of range.")
         }
-        PgcBrowseError::InvalidUpstreamPagination | PgcBrowseError::UpstreamUnavailable => {
+        PgcBrowseError::InvalidFilter => {
+            Status::invalid_argument("Invalid PGC catalog filter or sort order.")
+        }
+        PgcBrowseError::InvalidSearchQuery => {
+            Status::invalid_argument("Invalid PGC search keyword or scope.")
+        }
+        PgcBrowseError::InvalidUpstreamPagination | PgcBrowseError::InvalidUpstreamIndex => {
+            Status::data_loss("Bilibili returned an invalid PGC catalog page.")
+        }
+        PgcBrowseError::UpstreamUnavailable => {
             Status::unavailable("Bilibili public catalog is temporarily unavailable.")
         }
     }
@@ -263,6 +273,10 @@ impl ServerService for ServerGrpcService {
                 .push(ServerCapability::BilibiliResolutionV2.into());
             info.capabilities
                 .push(ServerCapability::BilibiliPgcBrowse.into());
+            info.capabilities
+                .push(ServerCapability::BilibiliPgcCatalog.into());
+            info.capabilities
+                .push(ServerCapability::BilibiliPgcSearch.into());
         }
         if self.state.library.supports_http_range_playback() {
             info.capabilities.push(ServerCapability::HttpRange.into());
@@ -288,6 +302,8 @@ impl ServerService for ServerGrpcService {
         {
             info.capabilities
                 .push(ServerCapability::MediaDirectorySettings.into());
+            info.capabilities
+                .push(ServerCapability::MediaDirectoryFolderBrowsing.into());
         }
 
         Ok(Response::new(info))
@@ -2016,7 +2032,61 @@ impl TaskService for TaskGrpcService {
         self.require_bilibili_resolution_v2()?;
         self.state
             .bilibili_pgc_browse
-            .movies(request.into_inner().page)
+            .movies(request.into_inner())
+            .await
+            .map(Response::new)
+            .map_err(pgc_browse_status)
+    }
+
+    async fn get_bilibili_movie_filters(
+        &self,
+        _request: Request<crate::generated::tvos_net_player::v1::GetBilibiliMovieFiltersRequest>,
+    ) -> Result<Response<crate::generated::tvos_net_player::v1::BilibiliMovieFilters>, Status> {
+        self.require_bilibili_resolution_v2()?;
+        self.state
+            .bilibili_pgc_browse
+            .movie_filters()
+            .await
+            .map(Response::new)
+            .map_err(pgc_browse_status)
+    }
+
+    async fn list_bilibili_pgc_index(
+        &self,
+        request: Request<crate::generated::tvos_net_player::v1::ListBilibiliPgcIndexRequest>,
+    ) -> Result<Response<crate::generated::tvos_net_player::v1::BilibiliPgcIndexPage>, Status> {
+        self.require_bilibili_resolution_v2()?;
+        self.state
+            .bilibili_pgc_browse
+            .pgc_index(request.into_inner())
+            .await
+            .map(Response::new)
+            .map_err(pgc_browse_status)
+    }
+
+    async fn get_bilibili_pgc_index_filters(
+        &self,
+        request: Request<crate::generated::tvos_net_player::v1::GetBilibiliPgcIndexFiltersRequest>,
+    ) -> Result<Response<crate::generated::tvos_net_player::v1::BilibiliPgcIndexFilters>, Status>
+    {
+        self.require_bilibili_resolution_v2()?;
+        self.state
+            .bilibili_pgc_browse
+            .pgc_index_filters(request.into_inner())
+            .await
+            .map(Response::new)
+            .map_err(pgc_browse_status)
+    }
+
+    async fn search_bilibili_pgc(
+        &self,
+        request: Request<crate::generated::tvos_net_player::v1::SearchBilibiliPgcRequest>,
+    ) -> Result<Response<crate::generated::tvos_net_player::v1::BilibiliPgcSearchPage>, Status>
+    {
+        self.require_bilibili_resolution_v2()?;
+        self.state
+            .bilibili_pgc_browse
+            .search_pgc(request.into_inner())
             .await
             .map(Response::new)
             .map_err(pgc_browse_status)
@@ -2698,6 +2768,20 @@ impl CacheService for CacheGrpcService {
         let remote = request.remote_addr();
         let snapshot = control.update(remote, request.into_inner()).await?;
         Ok(Response::new(snapshot))
+    }
+
+    async fn list_media_directory_children(
+        &self,
+        request: Request<ListMediaDirectoryChildrenRequest>,
+    ) -> Result<Response<ListMediaDirectoryChildrenResponse>, Status> {
+        let control = self
+            .state
+            .library
+            .media_directory_control()
+            .ok_or_else(|| Status::unavailable("Media directory browsing is not enabled."))?;
+        let remote = request.remote_addr();
+        let response = control.list_children(remote, request.into_inner()).await?;
+        Ok(Response::new(response))
     }
 
     async fn get_hls_cache_status(
@@ -7192,6 +7276,30 @@ mod tests {
         );
         assert!(
             info.capabilities
+                .contains(&(ServerCapability::BilibiliPgcCatalog as i32))
+        );
+        assert!(
+            info.capabilities
+                .contains(&(ServerCapability::BilibiliPgcSearch as i32))
+        );
+        assert!(
+            info.capabilities
+                .contains(&(ServerCapability::BilibiliPgcCatalog as i32))
+        );
+        assert!(
+            info.capabilities
+                .contains(&(ServerCapability::BilibiliPgcSearch as i32))
+        );
+        assert!(
+            info.capabilities
+                .contains(&(ServerCapability::BilibiliPgcCatalog as i32))
+        );
+        assert!(
+            info.capabilities
+                .contains(&(ServerCapability::BilibiliPgcSearch as i32))
+        );
+        assert!(
+            info.capabilities
                 .contains(&(ServerCapability::BilibiliTaskSelection as i32))
         );
         assert!(
@@ -7255,6 +7363,16 @@ mod tests {
                 .capabilities
                 .contains(&(ServerCapability::BilibiliPgcBrowse as i32))
         );
+        assert!(
+            !info
+                .capabilities
+                .contains(&(ServerCapability::BilibiliPgcCatalog as i32))
+        );
+        assert!(
+            !info
+                .capabilities
+                .contains(&(ServerCapability::BilibiliPgcSearch as i32))
+        );
 
         let tasks = TaskGrpcService::new(state);
         let timetable_error = tasks
@@ -7263,10 +7381,24 @@ mod tests {
             .expect_err("timetable must require resolution v2");
         assert_eq!(tonic::Code::FailedPrecondition, timetable_error.code());
         let movies_error = tasks
-            .list_bilibili_movies(Request::new(ListBilibiliMoviesRequest { page: 0 }))
+            .list_bilibili_movies(Request::new(ListBilibiliMoviesRequest::default()))
             .await
             .expect_err("movie browse must require resolution v2");
         assert_eq!(tonic::Code::FailedPrecondition, movies_error.code());
+        let pgc_index_error = tasks
+            .list_bilibili_pgc_index(Request::new(
+                crate::generated::tvos_net_player::v1::ListBilibiliPgcIndexRequest::default(),
+            ))
+            .await
+            .expect_err("pgc index must require resolution v2");
+        assert_eq!(tonic::Code::FailedPrecondition, pgc_index_error.code());
+        let pgc_search_error = tasks
+            .search_bilibili_pgc(Request::new(
+                crate::generated::tvos_net_player::v1::SearchBilibiliPgcRequest::default(),
+            ))
+            .await
+            .expect_err("pgc search must require resolution v2");
+        assert_eq!(tonic::Code::FailedPrecondition, pgc_search_error.code());
     }
 
     #[tokio::test]

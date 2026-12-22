@@ -111,6 +111,7 @@ final class GRPCCacheControlClientTests: XCTestCase {
         title.seasonID = 9_876_543_210
         title.title = "Series"
         title.subtitle = "Season subtitle"
+        title.episodeID = 8_765_432_109
         var day = TvosNetPlayer_V1_BilibiliAnimeTimetableDay()
         day.date = "2026-05-31"
         day.dateTs = -123
@@ -124,13 +125,22 @@ final class GRPCCacheControlClientTests: XCTestCase {
                 date: "2026-05-31",
                 dateTimestamp: -123,
                 isToday: true,
-                titles: [BilibiliPgcTitle(seasonID: 9_876_543_210, title: "Series", subtitle: "Season subtitle")]
+                titles: [
+                    BilibiliPgcTitle(
+                        seasonID: 9_876_543_210,
+                        title: "Series",
+                        subtitle: "Season subtitle",
+                        episodeID: 8_765_432_109
+                    )
+                ]
             ))
 
         var moviePage = TvosNetPlayer_V1_BilibiliMoviePage()
+        title.episodeID = 0
         moviePage.titles = [title]
         moviePage.nextPage = 0
         XCTAssertNil(BilibiliMoviePage(moviePage).nextPage)
+        XCTAssertNil(BilibiliMoviePage(moviePage).titles.first?.episodeID)
         moviePage.nextPage = 3
         XCTAssertEqual(BilibiliMoviePage(moviePage).nextPage, 3)
     }
@@ -267,6 +277,62 @@ final class GRPCCacheControlClientTests: XCTestCase {
         unknownProto.failureKind = .UNRECOGNIZED(5678)
         XCTAssertEqual(HlsCacheFillStatus(unknownProto).state, .unspecified)
         XCTAssertEqual(HlsCacheFillStatus(unknownProto).failureKind, .unspecified)
+    }
+
+    func testGenericPgcIndexFiltersAndSearchProtoMapping() {
+        var titleProto = TvosNetPlayer_V1_BilibiliPgcTitle()
+        titleProto.seasonID = 95_645
+        titleProto.title = "舌尖上的中国4"
+        titleProto.subtitle = "纪录片 | 全7集 | 9.4★"
+        titleProto.seasonType = 3
+
+        var indexPageProto = TvosNetPlayer_V1_BilibiliPgcIndexPage()
+        indexPageProto.titles = [titleProto]
+        indexPageProto.nextPage = 2
+        let indexPage = BilibiliPgcIndexPage(indexPageProto)
+        XCTAssertEqual(indexPage.titles.count, 1)
+        XCTAssertEqual(indexPage.titles[0].seasonID, 95_645)
+        XCTAssertEqual(indexPage.titles[0].seasonType, 3)
+        XCTAssertFalse(indexPage.titles[0].isMovie)
+        XCTAssertEqual(indexPage.nextPage, 2)
+
+        var filtersProto = TvosNetPlayer_V1_BilibiliPgcIndexFilters()
+        var group = TvosNetPlayer_V1_BilibiliPgcFilterGroup()
+        group.field = "producer_id"
+        group.label = "出品"
+        var option = TvosNetPlayer_V1_BilibiliPgcFilterOption()
+        option.value = "4"
+        option.label = "央视"
+        group.options = [option]
+        filtersProto.groups = [group]
+
+        var orderOption = TvosNetPlayer_V1_BilibiliPgcOrderOption()
+        orderOption.order = .danmaku
+        orderOption.label = "弹幕数量"
+        var unknownOrder = TvosNetPlayer_V1_BilibiliPgcOrderOption()
+        unknownOrder.order = .UNRECOGNIZED(99)
+        unknownOrder.label = "Future"
+        filtersProto.orders = [orderOption, unknownOrder]
+
+        let mappedFilters = BilibiliPgcIndexFilters(filtersProto)
+        XCTAssertEqual(mappedFilters.groups.count, 1)
+        XCTAssertEqual(mappedFilters.groups[0].field, "producer_id")
+        XCTAssertEqual(mappedFilters.groups[0].options[0].label, "央视")
+        XCTAssertEqual(mappedFilters.orders, [.init(order: .danmaku, label: "弹幕数量")])
+
+        var searchProto = TvosNetPlayer_V1_BilibiliPgcSearchPage()
+        var movieTitle = TvosNetPlayer_V1_BilibiliPgcTitle()
+        movieTitle.seasonID = 48_706
+        movieTitle.title = "流浪地球3"
+        movieTitle.seasonType = 2
+        searchProto.titles = [movieTitle]
+        searchProto.nextPage = 0
+        searchProto.total = 1
+        let searchPage = BilibiliPgcSearchPage(searchProto)
+        XCTAssertEqual(searchPage.titles.count, 1)
+        XCTAssertTrue(searchPage.titles[0].isMovie)
+        XCTAssertNil(searchPage.nextPage)
+        XCTAssertEqual(searchPage.total, 1)
     }
 
     private struct SentinelTransportError: Error, LocalizedError {

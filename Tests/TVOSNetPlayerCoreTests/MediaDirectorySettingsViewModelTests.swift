@@ -18,6 +18,118 @@ final class MediaDirectorySettingsViewModelTests: XCTestCase {
     }
 
     @MainActor
+    func testFolderBrowserOpensAllowedRootSupportsDescentAndParent() async {
+        let rootPage = MediaDirectoryChildrenPage(
+            directories: [MediaDirectoryChild(name: "Movies", path: "/srv/media/Movies")],
+            nextAfterName: nil
+        )
+        let nestedPage = MediaDirectoryChildrenPage(
+            directories: [MediaDirectoryChild(name: "T5s", path: "/srv/media/Movies/T5s")],
+            nextAfterName: nil
+        )
+        let client = MediaDirectorySettingsClient(
+            settings: [settingsSnapshot(revision: 1, allowed: ["/srv/media"])],
+            folderPages: [
+                "/srv/media": ["": rootPage],
+                "/srv/media/Movies": ["": nestedPage],
+            ]
+        )
+        let model = MediaDirectorySettingsViewModel(endpoint: endpoint, client: client)
+
+        await model.load()
+        XCTAssertEqual(model.browsedDirectoryPath, "/srv/media")
+        XCTAssertEqual(model.childDirectories, rootPage.directories)
+        XCTAssertTrue(model.canAddBrowsedDirectory)
+
+        await model.openFolder("/srv/media/Movies")
+        XCTAssertEqual(model.childDirectories, nestedPage.directories)
+        await model.openParentFolder()
+        XCTAssertEqual(model.browsedDirectoryPath, "/srv/media")
+        let requests = await client.folderRequests
+        XCTAssertEqual(requests.map(\.path), ["/srv/media", "/srv/media/Movies", "/srv/media"])
+    }
+
+    @MainActor
+    func testFolderPaginationAppendsAndAddFolderOnlyChangesDraft() async {
+        let firstPage = MediaDirectoryChildrenPage(
+            directories: [MediaDirectoryChild(name: "A", path: "/srv/media/A")],
+            nextAfterName: "A"
+        )
+        let secondPage = MediaDirectoryChildrenPage(
+            directories: [MediaDirectoryChild(name: "B", path: "/srv/media/B")],
+            nextAfterName: nil
+        )
+        let client = MediaDirectorySettingsClient(
+            settings: [settingsSnapshot(revision: 12, allowed: ["/srv/media"])],
+            folderPages: ["/srv/media": ["": firstPage, "A": secondPage]]
+        )
+        let model = MediaDirectorySettingsViewModel(endpoint: endpoint, client: client)
+        await model.load()
+        XCTAssertEqual(model.childDirectories, firstPage.directories)
+
+        await model.loadMoreFolderChildren()
+        XCTAssertEqual(model.childDirectories, firstPage.directories + secondPage.directories)
+        XCTAssertTrue(model.addBrowsedDirectory())
+        XCTAssertEqual(model.directories, ["/srv/media"])
+        XCTAssertEqual(model.snapshot?.revision, 12)
+        XCTAssertTrue(model.hasChanges)
+        let requests = await client.folderRequests
+        XCTAssertEqual(requests.map(\.afterName), [nil, "A"])
+    }
+
+    @MainActor
+    func testOlderServerKeepsManualPathFallbackAndSkipsFolderRPC() async {
+        let client = MediaDirectorySettingsClient(
+            serverInfo: serverInfo(supportsFolderBrowsing: false),
+            settings: [settingsSnapshot(revision: 4, allowed: ["/srv/media"])]
+        )
+        let model = MediaDirectorySettingsViewModel(endpoint: endpoint, client: client)
+
+        await model.load()
+
+        XCTAssertTrue(model.isAvailable)
+        XCTAssertFalse(model.supportsFolderBrowsing)
+        XCTAssertTrue(model.addDirectory("/srv/media/Manual"))
+        let requests = await client.folderRequests
+        XCTAssertTrue(requests.isEmpty)
+    }
+
+    @MainActor
+    func testUnimplementedFolderRPCFallsBackToManualEntry() async {
+        let client = MediaDirectorySettingsClient(
+            settings: [settingsSnapshot(revision: 5, allowed: ["/srv/media"])],
+            folderBrowsingUnsupported: true
+        )
+        let model = MediaDirectorySettingsViewModel(endpoint: endpoint, client: client)
+
+        await model.load()
+
+        XCTAssertTrue(model.isAvailable)
+        XCTAssertFalse(model.supportsFolderBrowsing)
+        XCTAssertTrue(model.addDirectory("/srv/media/Manual"))
+        let requests = await client.folderRequests
+        XCTAssertEqual(requests.count, 1)
+    }
+
+    @MainActor
+    func testFolderBrowserHandlesEmptyResultsAndRejectsInvalidServerPaths() async {
+        let empty = MediaDirectoryChildrenPage(directories: [], nextAfterName: nil)
+        let client = MediaDirectorySettingsClient(
+            settings: [settingsSnapshot(revision: 1, allowed: ["/srv/media"])],
+            folderPages: ["/srv/media": ["": empty]]
+        )
+        let model = MediaDirectorySettingsViewModel(endpoint: endpoint, client: client)
+        await model.load()
+        XCTAssertTrue(model.didLoadFolderChildren)
+        XCTAssertTrue(model.childDirectories.isEmpty)
+
+        await model.openFolder("/srv/media/../private")
+        let requests = await client.folderRequests
+        XCTAssertEqual(requests.count, 1)
+        XCTAssertNotNil(model.folderBrowserErrorMessage)
+    }
+
+    @MainActor
     func testAddRequiresAbsolutePathAtOrBeneathAllowedBase() async {
         let client = MediaDirectorySettingsClient(
             settings: [settingsSnapshot(revision: 1, allowed: ["/srv/media"])]
@@ -133,13 +245,23 @@ final class MediaDirectorySettingsViewModelTests: XCTestCase {
         CacheServerEndpoint(host: "127.0.0.1", port: 50_051)
     }
 
-    private func serverInfo(supportsSettings: Bool = true) -> CacheServerSummary {
-        CacheServerSummary(
+    private func serverInfo(
+        supportsSettings: Bool = true,
+        supportsFolderBrowsing: Bool = true
+    ) -> CacheServerSummary {
+        var capabilities: [String] = []
+        if supportsSettings {
+            capabilities.append(CacheServerCapability.mediaDirectorySettings)
+        }
+        if supportsFolderBrowsing {
+            capabilities.append(CacheServerCapability.mediaDirectoryFolderBrowsing)
+        }
+        return CacheServerSummary(
             id: "test",
             name: "Test",
             version: "1",
             mediaBaseURIs: [],
-            capabilities: supportsSettings ? [CacheServerCapability.mediaDirectorySettings] : []
+            capabilities: capabilities
         )
     }
 
@@ -161,8 +283,11 @@ private actor MediaDirectorySettingsClient: CacheControlClient {
     private var settingsResponses: [MediaDirectorySettingsSnapshot]
     private var currentSettings: MediaDirectorySettingsSnapshot?
     private let updateOutcome: UpdateOutcome
+    private let folderPages: [String: [String: MediaDirectoryChildrenPage]]
+    private let folderBrowsingUnsupported: Bool
     private(set) var settingsCallCount = 0
     private(set) var updateRequests: [UpdateMediaDirectorySettingsRequest] = []
+    private(set) var folderRequests: [FolderRequest] = []
 
     init(
         serverInfo: CacheServerSummary = CacheServerSummary(
@@ -170,15 +295,22 @@ private actor MediaDirectorySettingsClient: CacheControlClient {
             name: "Test",
             version: "1",
             mediaBaseURIs: [],
-            capabilities: [CacheServerCapability.mediaDirectorySettings]
+            capabilities: [
+                CacheServerCapability.mediaDirectorySettings,
+                CacheServerCapability.mediaDirectoryFolderBrowsing,
+            ]
         ),
         settings: [MediaDirectorySettingsSnapshot] = [],
-        updateOutcome: UpdateOutcome = .busy
+        updateOutcome: UpdateOutcome = .busy,
+        folderPages: [String: [String: MediaDirectoryChildrenPage]] = [:],
+        folderBrowsingUnsupported: Bool = false
     ) {
         self.serverInfo = serverInfo
         settingsResponses = settings
         currentSettings = settings.first
         self.updateOutcome = updateOutcome
+        self.folderPages = folderPages
+        self.folderBrowsingUnsupported = folderBrowsingUnsupported
     }
 
     func getServerInfo() async throws -> CacheServerSummary {
@@ -248,6 +380,28 @@ private actor MediaDirectorySettingsClient: CacheControlClient {
         case .busy:
             throw CacheControlClientBusy()
         }
+    }
+
+    func listMediaDirectoryChildren(
+        path: String,
+        afterName: String?,
+        pageSize: Int
+    ) async throws -> MediaDirectoryChildrenPage {
+        folderRequests.append(FolderRequest(path: path, afterName: afterName, pageSize: pageSize))
+        if folderBrowsingUnsupported {
+            throw CacheControlClientUnsupportedOperation.mediaDirectoryFolderBrowsing
+        }
+        return folderPages[path]?[afterName ?? ""]
+            ?? MediaDirectoryChildrenPage(
+                directories: [],
+                nextAfterName: nil
+            )
+    }
+
+    struct FolderRequest: Equatable, Sendable {
+        let path: String
+        let afterName: String?
+        let pageSize: Int
     }
 
     enum UpdateOutcome: Sendable {

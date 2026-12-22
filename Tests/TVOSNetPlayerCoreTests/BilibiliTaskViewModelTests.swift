@@ -1721,6 +1721,286 @@ final class BilibiliTaskViewModelTests: XCTestCase {
         XCTAssertTrue(v2TaskRequests.isEmpty)
     }
 
+    func testLatestPgcEpisodeReadsEveryForwardPageAndReportsTruncatedSnapshot() async {
+        let source = "https://www.bilibili.com/bangumi/play/ss12345"
+        let candidates = (1...121).map { number in
+            makePgcEpisodeCandidate(
+                selectionID: "pgc-episode-\(number)",
+                title: "Episode \(number)",
+                contentID: "ep-\(number)",
+                index: number
+            )
+        }
+        let client = FakeBilibiliCacheControlClient(
+            resolveResponses: [
+                .success(
+                    .fixture(
+                        source: source,
+                        sourceKind: "season",
+                        candidates: candidates,
+                        defaultSelectionID: "pgc-episode-1",
+                        candidatesTruncated: true
+                    ))
+            ],
+            createResponses: []
+        )
+        let model = BilibiliTaskViewModel(clientFactory: { _ in client })
+        let didResolve = await model.resolvePgcSeason(seasonID: 12345, serverAddressText: "mac-mini.local:50051")
+        XCTAssertTrue(didResolve)
+
+        let lookup = await model.latestResolvedPgcEpisode(serverAddressText: "mac-mini.local:50051")
+
+        XCTAssertTrue(lookup.isComplete)
+        XCTAssertTrue(lookup.isSnapshotTruncated)
+        XCTAssertEqual(lookup.candidate?.selectionID, "pgc-episode-121")
+        XCTAssertNotNil(lookup.message)
+        XCTAssertEqual(model.resolvedCandidates.count, 121)
+        let pageRequests = await client.resolutionPageRequestsSnapshot()
+        XCTAssertEqual(pageRequests.count, 2)
+        XCTAssertNotEqual(pageRequests[0].pageToken, pageRequests[1].pageToken)
+    }
+
+    func testPgcEpisodeLookupUsesExplicitTitleNumberAndReturnsLoadedMatchImmediately() async {
+        let source = "https://www.bilibili.com/bangumi/play/ss12345"
+        let candidates = [
+            makePgcEpisodeCandidate(selectionID: "special-ova", title: "OVA 1", contentID: "ep-ova", index: 1),
+            makePgcEpisodeCandidate(selectionID: "episode-seven", title: "Episode 7", contentID: "ep-7", index: 2),
+        ]
+        let client = FakeBilibiliCacheControlClient(
+            resolveResponses: [
+                .success(
+                    .fixture(
+                        source: source,
+                        sourceKind: "season",
+                        candidates: candidates,
+                        defaultSelectionID: "special-ova"
+                    ))
+            ],
+            createResponses: []
+        )
+        let model = BilibiliTaskViewModel(clientFactory: { _ in client })
+        let didResolve = await model.resolvePgcSeason(seasonID: 12345, serverAddressText: "mac-mini.local:50051")
+        XCTAssertTrue(didResolve)
+
+        let missingOrdinal = await model.resolvedPgcEpisode(number: 1, serverAddressText: "mac-mini.local:50051")
+        let explicitNumber = await model.resolvedPgcEpisode(number: 7, serverAddressText: "mac-mini.local:50051")
+
+        XCTAssertTrue(missingOrdinal.isComplete)
+        XCTAssertNil(missingOrdinal.candidate)
+        XCTAssertEqual(explicitNumber.candidate?.selectionID, "episode-seven")
+        let pageRequests = await client.resolutionPageRequestsSnapshot()
+        XCTAssertTrue(pageRequests.isEmpty)
+        XCTAssertNil(model.publishedPgcEpisodeNumber(for: candidates[0]))
+        XCTAssertEqual(model.publishedPgcEpisodeNumber(for: candidates[1]), 7)
+        XCTAssertEqual(
+            model.publishedPgcEpisodeNumber(
+                for: BilibiliResolvedCandidate(
+                    selectionID: "ep-1",
+                    title: "1",
+                    subtitle: "第一集",
+                    sourceKind: "season_episode",
+                    contentID: "1",
+                    index: 1,
+                    durationSeconds: 0,
+                    coverURI: ""
+                )
+            ),
+            1
+        )
+        XCTAssertEqual(
+            model.publishedPgcEpisodeNumber(
+                for: BilibiliResolvedCandidate(
+                    selectionID: "ep-2",
+                    title: "2",
+                    subtitle: "Episode 2",
+                    sourceKind: "season_episode",
+                    contentID: "2",
+                    index: 2,
+                    durationSeconds: 0,
+                    coverURI: ""
+                )
+            ),
+            2
+        )
+        XCTAssertNil(
+            model.publishedPgcEpisodeNumber(
+                for: BilibiliResolvedCandidate(
+                    selectionID: "ep-sp",
+                    title: "1",
+                    subtitle: "SP 番外",
+                    sourceKind: "season_episode",
+                    contentID: "3",
+                    index: 3,
+                    durationSeconds: 0,
+                    coverURI: ""
+                )
+            )
+        )
+    }
+
+    func testLatestPgcEpisodeReportsBlockedTailWithoutChoosingPartialLatest() async {
+        let source = "https://www.bilibili.com/bangumi/play/ss12345"
+        let candidates = (1...121).map { number in
+            makePgcEpisodeCandidate(
+                selectionID: "pgc-blocked-\(number)",
+                title: "Episode \(number)",
+                contentID: "ep-\(number)",
+                index: number
+            )
+        }
+        let client = FakeBilibiliCacheControlClient(
+            resolveResponses: [
+                .success(
+                    .fixture(
+                        source: source,
+                        sourceKind: "season",
+                        candidates: candidates,
+                        defaultSelectionID: "pgc-blocked-1"
+                    ))
+            ],
+            createResponses: []
+        )
+        let model = BilibiliTaskViewModel(clientFactory: { _ in client })
+        let didResolve = await model.resolvePgcSeason(seasonID: 12345, serverAddressText: "mac-mini.local:50051")
+        XCTAssertTrue(didResolve)
+        await client.setCandidatePageFailureNext("Temporary page failure.")
+
+        let lookup = await model.latestResolvedPgcEpisode(serverAddressText: "mac-mini.local:50051")
+
+        XCTAssertFalse(lookup.isComplete)
+        XCTAssertEqual(lookup.candidate?.selectionID, "pgc-blocked-50")
+        XCTAssertEqual(lookup.message, "Temporary page failure.")
+        XCTAssertEqual(model.resolvedCandidates.count, 50)
+    }
+
+    func testPgcPlaybackRequiresExactTimetableEpisodeIdentity() async {
+        let source = "https://www.bilibili.com/bangumi/play/ep12345"
+        let mismatch = makePgcEpisodeCandidate(
+            selectionID: "wrong-episode",
+            title: "Episode 9",
+            contentID: "99999",
+            index: 1
+        )
+        let exact = makePgcEpisodeCandidate(
+            selectionID: "exact-episode",
+            title: "Episode 9",
+            contentID: "12345",
+            index: 1
+        )
+        let client = FakeBilibiliCacheControlClient(
+            resolveResponses: [
+                .success(.fixture(source: source, candidates: [mismatch], defaultSelectionID: mismatch.selectionID)),
+                .success(.fixture(source: source, candidates: [exact], defaultSelectionID: exact.selectionID)),
+            ],
+            createResponses: [.success(.playableFixture(id: "pgc-exact-task", source: source))]
+        )
+        let model = BilibiliTaskViewModel(clientFactory: { _ in client })
+
+        let rejected = await model.playPgcEpisode(episodeID: 12345, serverAddressText: "mac-mini.local:50051")
+        XCTAssertNil(rejected)
+        XCTAssertNotNil(model.errorMessage)
+        let requestsAfterMismatch = await client.v2TaskRequestsSnapshot()
+        XCTAssertTrue(requestsAfterMismatch.isEmpty)
+
+        let accepted = await model.playPgcEpisode(episodeID: 12345, serverAddressText: "mac-mini.local:50051")
+
+        XCTAssertEqual(accepted?.candidateSelectionID, "exact-episode")
+        let requests = await client.v2TaskRequestsSnapshot()
+        XCTAssertEqual(requests.count, 1)
+        XCTAssertEqual(requests.first?.selection, .single(candidateToken: "exact-episode"))
+    }
+
+    func testPgcOneTapCanReplacePlayableTaskAndKeepsEpisodeSnapshot() async {
+        let source = "https://www.bilibili.com/bangumi/play/ss12345"
+        let first = makePgcEpisodeCandidate(
+            selectionID: "episode-one",
+            title: "Episode 1",
+            contentID: "ep-1",
+            index: 1
+        )
+        let second = makePgcEpisodeCandidate(
+            selectionID: "episode-two",
+            title: "Episode 2",
+            contentID: "ep-2",
+            index: 2
+        )
+        let client = FakeBilibiliCacheControlClient(
+            resolveResponses: [
+                .success(
+                    .fixture(
+                        source: source,
+                        sourceKind: "season",
+                        candidates: [first, second],
+                        defaultSelectionID: first.selectionID
+                    ))
+            ],
+            createResponses: [
+                .success(.playableFixture(id: "pgc-task-one", source: source)),
+                .success(.playableFixture(id: "pgc-task-two", source: source)),
+            ]
+        )
+        let model = BilibiliTaskViewModel(clientFactory: { _ in client })
+        let didResolve = await model.resolvePgcSeason(seasonID: 12345, serverAddressText: "mac-mini.local:50051")
+        XCTAssertTrue(didResolve)
+
+        let firstTarget = await model.playResolvedPgcCandidate(first, serverAddressText: "mac-mini.local:50051")
+        XCTAssertEqual(firstTarget?.taskID, "pgc-task-one")
+        XCTAssertTrue(model.canPlayResolvedPgcCandidate(second))
+        let secondTarget = await model.playResolvedPgcCandidate(second, serverAddressText: "mac-mini.local:50051")
+
+        XCTAssertEqual(secondTarget?.taskID, "pgc-task-two")
+        XCTAssertEqual(secondTarget?.candidateSelectionID, "episode-two")
+        let requests = await client.v2TaskRequestsSnapshot()
+        XCTAssertEqual(
+            requests.map(\.selection),
+            [
+                .single(candidateToken: "episode-one"),
+                .single(candidateToken: "episode-two"),
+            ])
+        let cancellations = await client.cancelledIDsSnapshot()
+        XCTAssertTrue(cancellations.isEmpty)
+    }
+
+    func testPgcSeasonCanReplacePlayableTaskWithoutCancellingItsServerWork() async {
+        let firstSource = "https://www.bilibili.com/bangumi/play/ss12345"
+        let secondSource = "https://www.bilibili.com/bangumi/play/ss67890"
+        let first = makePgcEpisodeCandidate(
+            selectionID: "episode-one",
+            title: "Episode 1",
+            contentID: "ep-1",
+            index: 1
+        )
+        let second = makePgcEpisodeCandidate(
+            selectionID: "episode-two",
+            title: "Episode 2",
+            contentID: "ep-2",
+            index: 1
+        )
+        let client = FakeBilibiliCacheControlClient(
+            resolveResponses: [
+                .success(.fixture(source: firstSource, sourceKind: "season", candidates: [first])),
+                .success(.fixture(source: secondSource, sourceKind: "season", candidates: [second])),
+            ],
+            createResponses: [.success(.playableFixture(id: "pgc-task-one", source: firstSource))]
+        )
+        let model = BilibiliTaskViewModel(clientFactory: { _ in client })
+        let didResolve = await model.resolvePgcSeason(seasonID: 12345, serverAddressText: "mac-mini.local:50051")
+        XCTAssertTrue(didResolve)
+        _ = await model.playResolvedPgcCandidate(first, serverAddressText: "mac-mini.local:50051")
+        XCTAssertTrue(model.canPreparePgcSeason)
+
+        let didResolveNextSeason = await model.resolvePgcSeason(
+            seasonID: 67890,
+            serverAddressText: "mac-mini.local:50051"
+        )
+
+        XCTAssertTrue(didResolveNextSeason)
+        XCTAssertNil(model.currentTask)
+        XCTAssertEqual(model.resolvedCandidates.map(\.selectionID), ["episode-two"])
+        let cancellations = await client.cancelledIDsSnapshot()
+        XCTAssertTrue(cancellations.isEmpty)
+    }
+
     func testCancelledPgcSeasonDoesNotInstallLateCandidates() async {
         let source = "https://www.bilibili.com/bangumi/play/ss12345"
         let client = FakeBilibiliCacheControlClient(createResponses: [], suspendsResolveResponses: true)
@@ -8443,6 +8723,24 @@ final class BilibiliTaskViewModelTests: XCTestCase {
         }
 
         XCTAssertTrue(condition(), file: file, line: line)
+    }
+
+    private func makePgcEpisodeCandidate(
+        selectionID: String,
+        title: String,
+        contentID: String,
+        index: Int
+    ) -> BilibiliResolvedCandidate {
+        BilibiliResolvedCandidate(
+            selectionID: selectionID,
+            title: title,
+            subtitle: "",
+            sourceKind: "season_episode",
+            contentID: contentID,
+            index: index,
+            durationSeconds: 60,
+            coverURI: ""
+        )
     }
 
     private func makeCandidates(count: Int, prefix: String) -> [BilibiliResolvedCandidate] {

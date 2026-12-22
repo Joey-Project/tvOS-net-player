@@ -131,6 +131,38 @@ public final class GRPCCacheControlClient: CacheControlClient {
         }
     }
 
+    public func listMediaDirectoryChildren(
+        path: String,
+        afterName: String? = nil,
+        pageSize: Int = 100
+    ) async throws -> MediaDirectoryChildrenPage {
+        do {
+            return try await withGRPCClient(
+                transport: .http2NIOTS(
+                    target: endpoint.grpcTarget,
+                    transportSecurity: endpoint.grpcTransportSecurity
+                )
+            ) { client in
+                let service = TvosNetPlayer_V1_CacheService.Client(wrapping: client)
+                var request = TvosNetPlayer_V1_ListMediaDirectoryChildrenRequest()
+                request.path = path
+                request.afterName = afterName ?? ""
+                request.pageSize = UInt32(max(1, min(200, pageSize)))
+                let response = try await service.listMediaDirectoryChildren(request, options: callOptions)
+                return MediaDirectoryChildrenPage(
+                    directories: response.directories.map {
+                        MediaDirectoryChild(name: $0.name, path: $0.path)
+                    },
+                    nextAfterName: response.nextAfterName.isEmpty ? nil : response.nextAfterName
+                )
+            }
+        } catch let error as RPCError where error.code == .unimplemented {
+            throw CacheControlClientUnsupportedOperation.mediaDirectoryFolderBrowsing
+        } catch let error as RPCError where error.code == .resourceExhausted {
+            throw CacheControlClientBusy()
+        }
+    }
+
     public func checkHealth() async throws -> CacheHealthStatus {
         do {
             return try await withGRPCClient(
@@ -280,6 +312,10 @@ public final class GRPCCacheControlClient: CacheControlClient {
     }
 
     public func listBilibiliMovies(page: UInt32) async throws -> BilibiliMoviePage {
+        try await listBilibiliMovies(page: page, query: BilibiliMovieQuery())
+    }
+
+    public func listBilibiliMovies(page: UInt32, query: BilibiliMovieQuery) async throws -> BilibiliMoviePage {
         try Task.checkCancellation()
         do {
             let result = try await withGRPCClient(
@@ -291,14 +327,167 @@ public final class GRPCCacheControlClient: CacheControlClient {
                 let service = TvosNetPlayer_V1_TaskService.Client(wrapping: client)
                 var request = TvosNetPlayer_V1_ListBilibiliMoviesRequest()
                 request.page = page
+                request.area = query.area
+                request.genre = query.genre
+                request.releaseDate = query.releaseDate
+                switch query.order {
+                case .popular: request.order = .popular
+                case .recentlyUpdated: request.order = .recentlyUpdated
+                case .score: request.order = .score
+                case .releaseDate: request.order = .releaseDate
+                }
                 return try await service.listBilibiliMovies(request, options: callOptions)
             }
             try Task.checkCancellation()
             return BilibiliMoviePage(result)
         } catch {
             if Task.isCancelled || error is CancellationError { throw CancellationError() }
+            if let rpcError = error as? RPCError {
+                switch rpcError.code {
+                case .unimplemented: throw CacheControlClientUnsupportedOperation.bilibiliPgcBrowse
+                case .dataLoss: throw BilibiliMovieCatalogError.invalidPage
+                case .unavailable, .deadlineExceeded: throw BilibiliMovieCatalogError.unavailable
+                default: break
+                }
+            }
+            throw error
+        }
+    }
+
+    public func getBilibiliMovieFilters() async throws -> BilibiliMovieFilters {
+        try Task.checkCancellation()
+        do {
+            let result = try await withGRPCClient(
+                transport: .http2NIOTS(
+                    target: endpoint.grpcTarget,
+                    transportSecurity: endpoint.grpcTransportSecurity
+                )
+            ) { client in
+                try await TvosNetPlayer_V1_TaskService.Client(wrapping: client).getBilibiliMovieFilters(
+                    TvosNetPlayer_V1_GetBilibiliMovieFiltersRequest(),
+                    options: callOptions
+                )
+            }
+            try Task.checkCancellation()
+            return BilibiliMovieFilters(
+                areas: result.areas.map { .init(value: $0.value, label: $0.label) },
+                genres: result.genres.map { .init(value: $0.value, label: $0.label) },
+                releaseDates: result.releaseDates.map { .init(value: $0.value, label: $0.label) }
+            )
+        } catch {
+            if Task.isCancelled || error is CancellationError { throw CancellationError() }
             if let rpcError = error as? RPCError, rpcError.code == .unimplemented {
                 throw CacheControlClientUnsupportedOperation.bilibiliPgcBrowse
+            }
+            throw error
+        }
+    }
+
+    public func listBilibiliPgcIndex(
+        kind: BilibiliPgcIndexKind,
+        page: UInt32,
+        query: BilibiliPgcIndexQuery
+    ) async throws -> BilibiliPgcIndexPage {
+        try Task.checkCancellation()
+        do {
+            let result = try await withGRPCClient(
+                transport: .http2NIOTS(
+                    target: endpoint.grpcTarget,
+                    transportSecurity: endpoint.grpcTransportSecurity
+                )
+            ) { client in
+                let service = TvosNetPlayer_V1_TaskService.Client(wrapping: client)
+                var request = TvosNetPlayer_V1_ListBilibiliPgcIndexRequest()
+                request.kind = TvosNetPlayer_V1_BilibiliPgcIndexKind(kind)
+                request.page = page
+                request.order = TvosNetPlayer_V1_BilibiliPgcIndexOrder(query.order)
+                request.filters = query.filters.keys.sorted().compactMap { field in
+                    guard let value = query.filters[field], !value.isEmpty else { return nil }
+                    var selection = TvosNetPlayer_V1_BilibiliPgcFilterSelection()
+                    selection.field = field
+                    selection.value = value
+                    return selection
+                }
+                return try await service.listBilibiliPgcIndex(request, options: callOptions)
+            }
+            try Task.checkCancellation()
+            return BilibiliPgcIndexPage(result)
+        } catch {
+            if Task.isCancelled || error is CancellationError { throw CancellationError() }
+            if let rpcError = error as? RPCError {
+                switch rpcError.code {
+                case .unimplemented: throw CacheControlClientUnsupportedOperation.bilibiliPgcCatalog
+                case .invalidArgument: throw BilibiliPgcCatalogError.invalidFilter
+                case .dataLoss: throw BilibiliPgcCatalogError.invalidPage
+                case .unavailable, .deadlineExceeded: throw BilibiliPgcCatalogError.unavailable
+                default: break
+                }
+            }
+            throw error
+        }
+    }
+
+    public func getBilibiliPgcIndexFilters(kind: BilibiliPgcIndexKind) async throws -> BilibiliPgcIndexFilters {
+        try Task.checkCancellation()
+        do {
+            let result = try await withGRPCClient(
+                transport: .http2NIOTS(
+                    target: endpoint.grpcTarget,
+                    transportSecurity: endpoint.grpcTransportSecurity
+                )
+            ) { client in
+                var request = TvosNetPlayer_V1_GetBilibiliPgcIndexFiltersRequest()
+                request.kind = TvosNetPlayer_V1_BilibiliPgcIndexKind(kind)
+                return try await TvosNetPlayer_V1_TaskService.Client(wrapping: client)
+                    .getBilibiliPgcIndexFilters(request, options: callOptions)
+            }
+            try Task.checkCancellation()
+            return BilibiliPgcIndexFilters(result)
+        } catch {
+            if Task.isCancelled || error is CancellationError { throw CancellationError() }
+            if let rpcError = error as? RPCError {
+                switch rpcError.code {
+                case .unimplemented: throw CacheControlClientUnsupportedOperation.bilibiliPgcCatalog
+                case .unavailable, .deadlineExceeded: throw BilibiliPgcCatalogError.unavailable
+                default: break
+                }
+            }
+            throw error
+        }
+    }
+
+    public func searchBilibiliPgc(
+        keyword: String,
+        scope: BilibiliPgcSearchScope,
+        page: UInt32
+    ) async throws -> BilibiliPgcSearchPage {
+        try Task.checkCancellation()
+        do {
+            let result = try await withGRPCClient(
+                transport: .http2NIOTS(
+                    target: endpoint.grpcTarget,
+                    transportSecurity: endpoint.grpcTransportSecurity
+                )
+            ) { client in
+                var request = TvosNetPlayer_V1_SearchBilibiliPgcRequest()
+                request.keyword = keyword
+                request.scope = TvosNetPlayer_V1_BilibiliPgcSearchScope(scope)
+                request.page = page
+                return try await TvosNetPlayer_V1_TaskService.Client(wrapping: client)
+                    .searchBilibiliPgc(request, options: callOptions)
+            }
+            try Task.checkCancellation()
+            return BilibiliPgcSearchPage(result)
+        } catch {
+            if Task.isCancelled || error is CancellationError { throw CancellationError() }
+            if let rpcError = error as? RPCError {
+                switch rpcError.code {
+                case .unimplemented: throw CacheControlClientUnsupportedOperation.bilibiliPgcSearch
+                case .invalidArgument: throw BilibiliPgcCatalogError.invalidSearchQuery
+                case .dataLoss: throw BilibiliPgcCatalogError.invalidPage
+                case .unavailable, .deadlineExceeded: throw BilibiliPgcCatalogError.unavailable
+                default: break
+                }
             }
             throw error
         }
@@ -1319,7 +1508,102 @@ extension CacheServerSummary {
 
 extension BilibiliPgcTitle {
     init(_ proto: TvosNetPlayer_V1_BilibiliPgcTitle) {
-        self.init(seasonID: proto.seasonID, title: proto.title, subtitle: proto.subtitle)
+        self.init(
+            seasonID: proto.seasonID,
+            title: proto.title,
+            subtitle: proto.subtitle,
+            episodeID: proto.episodeID == 0 ? nil : proto.episodeID,
+            seasonType: proto.seasonType
+        )
+    }
+}
+
+extension TvosNetPlayer_V1_BilibiliPgcIndexKind {
+    init(_ kind: BilibiliPgcIndexKind) {
+        switch kind {
+        case .anime: self = .anime
+        case .movie: self = .movie
+        case .documentary: self = .documentary
+        case .guochuang: self = .guochuang
+        }
+    }
+}
+
+extension TvosNetPlayer_V1_BilibiliPgcIndexOrder {
+    init(_ order: BilibiliPgcIndexOrder) {
+        switch order {
+        case .popular: self = .popular
+        case .recentlyUpdated: self = .recentlyUpdated
+        case .score: self = .score
+        case .releaseDate: self = .releaseDate
+        case .startDate: self = .startDate
+        case .follow: self = .follow
+        case .danmaku: self = .danmaku
+        }
+    }
+}
+
+extension BilibiliPgcIndexOrder {
+    init?(_ proto: TvosNetPlayer_V1_BilibiliPgcIndexOrder) {
+        switch proto {
+        case .popular: self = .popular
+        case .recentlyUpdated: self = .recentlyUpdated
+        case .score: self = .score
+        case .releaseDate: self = .releaseDate
+        case .startDate: self = .startDate
+        case .follow: self = .follow
+        case .danmaku: self = .danmaku
+        case .UNRECOGNIZED: return nil
+        }
+    }
+}
+
+extension TvosNetPlayer_V1_BilibiliPgcSearchScope {
+    init(_ scope: BilibiliPgcSearchScope) {
+        switch scope {
+        case .all: self = .all
+        case .anime: self = .anime
+        case .movie: self = .movie
+        case .documentary: self = .documentary
+        case .filmAndTv: self = .filmAndTv
+        }
+    }
+}
+
+extension BilibiliPgcIndexPage {
+    init(_ proto: TvosNetPlayer_V1_BilibiliPgcIndexPage) {
+        self.init(
+            titles: proto.titles.map(BilibiliPgcTitle.init),
+            nextPage: proto.nextPage == 0 ? nil : proto.nextPage
+        )
+    }
+}
+
+extension BilibiliPgcIndexFilters {
+    init(_ proto: TvosNetPlayer_V1_BilibiliPgcIndexFilters) {
+        self.init(
+            groups: proto.groups.map { group in
+                Group(
+                    field: group.field,
+                    label: group.label,
+                    options: group.options.map { Option(value: $0.value, label: $0.label) }
+                )
+            },
+            orders: proto.orders.compactMap { option in
+                guard let order = BilibiliPgcIndexOrder(option.order) else { return nil }
+                return OrderOption(order: order, label: option.label)
+            }
+        )
+    }
+}
+
+extension BilibiliPgcSearchPage {
+    init(_ proto: TvosNetPlayer_V1_BilibiliPgcSearchPage) {
+        self.init(
+            titles: proto.titles.map(BilibiliPgcTitle.init),
+            nextPage: proto.nextPage == 0 ? nil : proto.nextPage,
+            total: proto.total
+        )
     }
 }
 

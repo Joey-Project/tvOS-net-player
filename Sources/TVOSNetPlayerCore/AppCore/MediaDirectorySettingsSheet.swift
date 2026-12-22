@@ -8,11 +8,17 @@ public struct MediaDirectorySettingsSheet: View {
     @State private var pathDraft = ""
     @State private var selectedDirectoryIndex: Int?
     @State private var confirmationAction: ConfirmationAction?
+    @State private var isBrowsingFolders: Bool
 
     private let onSaved: () async -> Void
 
-    public init(endpoint: CacheServerEndpoint, onSaved: @escaping () async -> Void) {
+    public init(
+        endpoint: CacheServerEndpoint,
+        startInFolderBrowser: Bool = false,
+        onSaved: @escaping () async -> Void
+    ) {
         _model = StateObject(wrappedValue: MediaDirectorySettingsViewModel(endpoint: endpoint))
+        _isBrowsingFolders = State(initialValue: startInFolderBrowser)
         self.onSaved = onSaved
     }
 
@@ -48,8 +54,18 @@ public struct MediaDirectorySettingsSheet: View {
 
     private var settingsList: some View {
         List {
-            directorySection
-            if !model.allowedBaseDirectories.isEmpty {
+            if isBrowsingFolders && model.supportsFolderBrowsing {
+                folderBrowserSection
+                directorySection
+                manualEntrySection
+            } else {
+                directorySection
+                manualEntrySection
+                if model.supportsFolderBrowsing {
+                    folderBrowserSection
+                }
+            }
+            if !model.supportsFolderBrowsing && !model.allowedBaseDirectories.isEmpty {
                 Section("Allowed Locations") {
                     ForEach(model.allowedBaseDirectories, id: \.self) { path in
                         Text(path).foregroundStyle(.secondary)
@@ -81,13 +97,74 @@ public struct MediaDirectorySettingsSheet: View {
             ForEach(Array(model.directories.enumerated()), id: \.offset) { entry in
                 directoryRow(entry.element, at: entry.offset)
             }
+            Button("Remove", role: .destructive, action: removeDirectory)
+                .disabled(!canRemoveDirectory)
+        }
+    }
+
+    @ViewBuilder
+    private var folderBrowserSection: some View {
+        Section("Folder Browser") {
+            if model.allowedBaseDirectories.isEmpty {
+                Text("No authorized locations are available.")
+                    .foregroundStyle(.secondary)
+            } else {
+                ForEach(model.allowedBaseDirectories, id: \.self) { root in
+                    Button {
+                        Task { await model.openFolder(root) }
+                    } label: {
+                        Label(root, systemImage: "externaldrive")
+                    }
+                    .disabled(!canBrowse)
+                }
+            }
+            if let currentPath = model.browsedDirectoryPath {
+                Text(currentPath)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+                Button {
+                    Task { await model.openParentFolder() }
+                } label: {
+                    Label("Parent Folder", systemImage: "arrow.up")
+                }
+                .disabled(!canBrowse || !model.canNavigateToParent)
+                Button("Add this Folder", action: addBrowsedDirectory)
+                    .disabled(!model.canAddBrowsedDirectory)
+
+                if model.isLoadingFolderChildren {
+                    ProgressView("Loading Folders")
+                }
+                if let message = model.folderBrowserErrorMessage {
+                    Text(message).foregroundStyle(.red)
+                } else if model.didLoadFolderChildren && model.childDirectories.isEmpty {
+                    Text("No subfolders.").foregroundStyle(.secondary)
+                }
+                ForEach(model.childDirectories) { directory in
+                    Button {
+                        Task { await model.openFolder(directory.path) }
+                    } label: {
+                        Label(directory.name, systemImage: "folder")
+                    }
+                    .disabled(!canBrowse)
+                }
+                if model.nextFolderPageAfterName != nil {
+                    Button("Load More Folders") {
+                        Task { await model.loadMoreFolderChildren() }
+                    }
+                    .disabled(!canBrowse)
+                }
+            }
+        }
+    }
+
+    private var manualEntrySection: some View {
+        Section("Add by Path") {
             HStack {
                 pathInput
                 Button("Add", action: addDirectory)
                     .disabled(!canEdit || pathDraft.isEmpty)
             }
-            Button("Remove", role: .destructive, action: removeDirectory)
-                .disabled(!canRemoveDirectory)
         }
     }
 
@@ -125,6 +202,13 @@ public struct MediaDirectorySettingsSheet: View {
         }
     }
 
+    private func addBrowsedDirectory() {
+        if model.addBrowsedDirectory() {
+            isBrowsingFolders = false
+            selectedDirectoryIndex = nil
+        }
+    }
+
     private func removeDirectory() {
         guard let index = selectedDirectoryIndex else { return }
         if model.removeDirectory(at: index) {
@@ -143,6 +227,10 @@ public struct MediaDirectorySettingsSheet: View {
 
     private var canEdit: Bool {
         model.isAvailable && !model.isLoading && !model.isSaving && !model.isStale
+    }
+
+    private var canBrowse: Bool {
+        canEdit && model.supportsFolderBrowsing && !model.isLoadingFolderChildren
     }
 
     private var canRemoveDirectory: Bool {

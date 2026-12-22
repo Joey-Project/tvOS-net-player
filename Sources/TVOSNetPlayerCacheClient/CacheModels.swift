@@ -235,6 +235,14 @@ public struct CacheServerSummary: Equatable, Sendable {
         capabilities.contains(CacheServerCapability.bilibiliPgcBrowse)
     }
 
+    public var supportsBilibiliPgcCatalog: Bool {
+        capabilities.contains(CacheServerCapability.bilibiliPgcCatalog)
+    }
+
+    public var supportsBilibiliPgcSearch: Bool {
+        capabilities.contains(CacheServerCapability.bilibiliPgcSearch)
+    }
+
     public var supportsBilibiliTaskSelection: Bool {
         capabilities.contains(CacheServerCapability.bilibiliTaskSelection)
     }
@@ -285,6 +293,10 @@ public struct CacheServerSummary: Equatable, Sendable {
 
     public var supportsMediaDirectorySettings: Bool {
         capabilities.contains(CacheServerCapability.mediaDirectorySettings)
+    }
+
+    public var supportsMediaDirectoryFolderBrowsing: Bool {
+        capabilities.contains(CacheServerCapability.mediaDirectoryFolderBrowsing)
     }
 
     public var supportsHLSPlaybackReadiness: Bool {
@@ -399,6 +411,28 @@ public struct MediaDirectorySettingsSnapshot: Equatable, Sendable {
     }
 }
 
+public struct MediaDirectoryChild: Equatable, Identifiable, Sendable {
+    public let name: String
+    public let path: String
+
+    public var id: String { path }
+
+    public init(name: String, path: String) {
+        self.name = name
+        self.path = path
+    }
+}
+
+public struct MediaDirectoryChildrenPage: Equatable, Sendable {
+    public let directories: [MediaDirectoryChild]
+    public let nextAfterName: String?
+
+    public init(directories: [MediaDirectoryChild], nextAfterName: String?) {
+        self.directories = directories
+        self.nextAfterName = nextAfterName
+    }
+}
+
 public struct UpdateMediaDirectorySettingsRequest: Equatable, Sendable {
     public let directories: [String]
     public let expectedRevision: UInt64
@@ -447,6 +481,7 @@ public enum CacheServerCapability {
     public static let taskOutputV2 = "taskOutputV2"
     public static let resolverSettingsWrite = "resolverSettingsWrite"
     public static let mediaDirectorySettings = "mediaDirectorySettings"
+    public static let mediaDirectoryFolderBrowsing = "mediaDirectoryFolderBrowsing"
     public static let bilibiliAccessKeyLogin = "bilibiliAccessKeyLogin"
     public static let bilibiliCredentialReadiness = "bilibiliCredentialReadiness"
     public static let hlsPlaybackReadiness = "hlsPlaybackReadiness"
@@ -454,17 +489,190 @@ public enum CacheServerCapability {
     public static let hlsPlaybackContext = "hlsPlaybackContext"
     public static let hlsPlaybackReaderBinding = "hlsPlaybackReaderBinding"
     public static let bilibiliPgcBrowse = "bilibiliPgcBrowse"
+    public static let bilibiliPgcCatalog = "bilibiliPgcCatalog"
+    public static let bilibiliPgcSearch = "bilibiliPgcSearch"
 }
 
 public struct BilibiliPgcTitle: Equatable, Sendable {
     public let seasonID: UInt64
     public let title: String
     public let subtitle: String
+    public let episodeID: UInt64?
+    public let seasonType: UInt32
 
-    public init(seasonID: UInt64, title: String, subtitle: String) {
+    public init(
+        seasonID: UInt64,
+        title: String,
+        subtitle: String,
+        episodeID: UInt64? = nil,
+        seasonType: UInt32 = 0
+    ) {
         self.seasonID = seasonID
         self.title = title
         self.subtitle = subtitle
+        self.episodeID = episodeID
+        self.seasonType = seasonType
+    }
+
+    public var isMovie: Bool {
+        seasonType == 2
+    }
+}
+
+public enum BilibiliPgcIndexKind: String, CaseIterable, Hashable, Identifiable, Sendable {
+    case anime
+    case movie
+    case documentary
+    case guochuang
+
+    public var id: String { rawValue }
+}
+
+public enum BilibiliPgcIndexOrder: String, CaseIterable, Hashable, Identifiable, Sendable {
+    case popular
+    case recentlyUpdated
+    case score
+    case releaseDate
+    case startDate
+    case follow
+    case danmaku
+
+    public var id: String { rawValue }
+
+    public var fallbackLabel: String {
+        switch self {
+        case .popular: "Popularity"
+        case .recentlyUpdated: "Recently Updated"
+        case .score: "Highest Rated"
+        case .releaseDate: "Release Date"
+        case .startDate: "Premiere Date"
+        case .follow: "Most Followed"
+        case .danmaku: "Most Danmaku"
+        }
+    }
+}
+
+public struct BilibiliPgcIndexQuery: Equatable, Sendable {
+    public var order: BilibiliPgcIndexOrder
+    public var filters: [String: String]
+
+    public init(order: BilibiliPgcIndexOrder = .popular, filters: [String: String] = [:]) {
+        self.order = order
+        self.filters = filters.filter { !$0.value.isEmpty }
+    }
+
+    public func value(for field: String) -> String {
+        filters[field] ?? ""
+    }
+
+    public mutating func setValue(_ value: String, for field: String) {
+        if value.isEmpty {
+            filters.removeValue(forKey: field)
+        } else {
+            filters[field] = value
+        }
+    }
+}
+
+public struct BilibiliPgcIndexFilters: Equatable, Sendable {
+    public struct Option: Equatable, Hashable, Sendable {
+        public let value: String
+        public let label: String
+
+        public init(value: String, label: String) {
+            self.value = value
+            self.label = label
+        }
+    }
+
+    public struct Group: Equatable, Identifiable, Sendable {
+        public var id: String { field }
+        public let field: String
+        public let label: String
+        public let options: [Option]
+
+        public init(field: String, label: String, options: [Option]) {
+            self.field = field
+            self.label = label
+            self.options = options
+        }
+    }
+
+    public struct OrderOption: Equatable, Hashable, Identifiable, Sendable {
+        public var id: BilibiliPgcIndexOrder { order }
+        public let order: BilibiliPgcIndexOrder
+        public let label: String
+
+        public init(order: BilibiliPgcIndexOrder, label: String) {
+            self.order = order
+            self.label = label
+        }
+    }
+
+    public let groups: [Group]
+    public let orders: [OrderOption]
+
+    public init(groups: [Group], orders: [OrderOption]) {
+        self.groups = groups
+        self.orders = orders
+    }
+}
+
+public struct BilibiliPgcIndexPage: Equatable, Sendable {
+    public let titles: [BilibiliPgcTitle]
+    public let nextPage: UInt32?
+
+    public init(titles: [BilibiliPgcTitle], nextPage: UInt32?) {
+        self.titles = titles
+        self.nextPage = nextPage
+    }
+}
+
+public enum BilibiliPgcSearchScope: String, CaseIterable, Hashable, Identifiable, Sendable {
+    case all
+    case anime
+    case movie
+    case documentary
+    case filmAndTv
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .all: "All PGC"
+        case .anime: "Anime"
+        case .movie: "Movies"
+        case .documentary: "Documentaries"
+        case .filmAndTv: "Film & TV"
+        }
+    }
+}
+
+public struct BilibiliPgcSearchPage: Equatable, Sendable {
+    public let titles: [BilibiliPgcTitle]
+    public let nextPage: UInt32?
+    public let total: UInt64
+
+    public init(titles: [BilibiliPgcTitle], nextPage: UInt32?, total: UInt64 = 0) {
+        self.titles = titles
+        self.nextPage = nextPage
+        self.total = total
+    }
+}
+
+public enum BilibiliPgcCatalogError: LocalizedError, Equatable {
+    case invalidPage
+    case invalidFilter
+    case invalidSearchQuery
+    case unavailable
+
+    public var errorDescription: String? {
+        switch self {
+        case .invalidPage: "Bilibili returned an invalid catalog page. Try again or change filters."
+        case .invalidFilter: "One or more selected filters are invalid for this catalog."
+        case .invalidSearchQuery: "Enter a valid search keyword."
+        case .unavailable: "The Bilibili PGC catalog is temporarily unavailable. Try again."
+        }
     }
 }
 
@@ -482,6 +690,49 @@ public struct BilibiliAnimeTimetableDay: Equatable, Sendable {
     }
 }
 
+public struct BilibiliMovieQuery: Equatable, Sendable {
+    public enum Order: String, CaseIterable, Sendable {
+        case popular
+        case recentlyUpdated
+        case score
+        case releaseDate
+    }
+
+    public var area: String
+    public var genre: String
+    public var releaseDate: String
+    public var order: Order
+
+    public init(area: String = "", genre: String = "", releaseDate: String = "", order: Order = .popular) {
+        self.area = area
+        self.genre = genre
+        self.releaseDate = releaseDate
+        self.order = order
+    }
+}
+
+public struct BilibiliMovieFilters: Equatable, Sendable {
+    public struct Option: Equatable, Sendable {
+        public let value: String
+        public let label: String
+
+        public init(value: String, label: String) {
+            self.value = value
+            self.label = label
+        }
+    }
+
+    public let areas: [Option]
+    public let genres: [Option]
+    public let releaseDates: [Option]
+
+    public init(areas: [Option], genres: [Option], releaseDates: [Option]) {
+        self.areas = areas
+        self.genres = genres
+        self.releaseDates = releaseDates
+    }
+}
+
 public struct BilibiliMoviePage: Equatable, Sendable {
     public let titles: [BilibiliPgcTitle]
     public let nextPage: UInt32?
@@ -489,6 +740,18 @@ public struct BilibiliMoviePage: Equatable, Sendable {
     public init(titles: [BilibiliPgcTitle], nextPage: UInt32?) {
         self.titles = titles
         self.nextPage = nextPage
+    }
+}
+
+public enum BilibiliMovieCatalogError: LocalizedError {
+    case invalidPage
+    case unavailable
+
+    public var errorDescription: String? {
+        switch self {
+        case .invalidPage: "Bilibili returned an invalid movie page. Try again or change filters."
+        case .unavailable: "The Bilibili movie catalog is temporarily unavailable. Try again."
+        }
     }
 }
 
