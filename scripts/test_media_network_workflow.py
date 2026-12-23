@@ -178,7 +178,11 @@ class MediaNetworkWorkflowTests(unittest.TestCase):
             self.assertIn("timeout-minutes: 2", block)
             self.assertIn("continue-on-error: true", block)
             self.assertIn("path: target", block)
-        self.assertNotIn("restore-keys:", restore)
+        self.assertIn("restore-keys:", restore)
+        self.assertIn(
+            "media-rust-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.media-toolchain.outputs.toolchain }}-",
+            restore.split("restore-keys:", 1)[1],
+        )
         self.assertNotIn("event_name", restore)
         self.assertIn("runner.os", restore)
         self.assertIn("runner.arch", restore)

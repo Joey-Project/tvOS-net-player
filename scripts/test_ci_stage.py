@@ -271,13 +271,23 @@ class SummaryTests(IsolatedEnvironmentTests):
             root = Path(directory)
             ci_stage.run_stage("core-tests", [sys.executable, "-c", "pass"], root)
             ci_stage.run_stage("toolchain-apple", [sys.executable, "-c", "pass"], root)
-            apple = ci_stage.summarize(root, group="apple")
+            ci_stage.run_stage("toolchain-rust", [sys.executable, "-c", "pass"], root)
+            linux = ci_stage.summarize(root, group="linux")
+            macos = ci_stage.summarize(root, group="macos")
+            tvos = ci_stage.summarize(root, group="tvos")
             core = ci_stage.summarize(root, group="core")
 
-        self.assertEqual([stage["stage"] for stage in apple["stages"]], list(ci_stage.APPLE_STAGES))
-        self.assertEqual(apple["stages"][0]["status"], "passed")
-        self.assertTrue(all(stage["status"] == "unavailable" for stage in apple["stages"][1:]))
-        self.assertNotIn("core-tests", [stage["stage"] for stage in apple["stages"]])
+        self.assertEqual([stage["stage"] for stage in linux["stages"]], list(ci_stage.LINUX_STAGES))
+        self.assertEqual(linux["stages"][0]["status"], "passed")
+        self.assertTrue(all(stage["status"] == "unavailable" for stage in linux["stages"][1:]))
+        self.assertEqual([stage["stage"] for stage in macos["stages"]], list(ci_stage.MACOS_STAGES))
+        self.assertEqual(macos["stages"][0]["status"], "passed")
+        self.assertEqual(macos["stages"][1]["status"], "passed")
+        self.assertTrue(all(stage["status"] == "unavailable" for stage in macos["stages"][2:]))
+        self.assertEqual([stage["stage"] for stage in tvos["stages"]], list(ci_stage.TVOS_STAGES))
+        self.assertEqual(tvos["stages"][0]["status"], "passed")
+        self.assertTrue(all(stage["status"] == "unavailable" for stage in tvos["stages"][1:]))
+        self.assertNotIn("core-tests", [stage["stage"] for stage in macos["stages"]])
         self.assertEqual([stage["stage"] for stage in core["stages"]], ["core-tests"])
         self.assertEqual(core["stages"][0]["status"], "passed")
 
@@ -356,8 +366,8 @@ class SummaryTests(IsolatedEnvironmentTests):
         self.assertEqual(result["cache_restores"], {"rust": "unavailable", "swift": "unavailable"})
 
 
-def workflow_steps(path: Path) -> dict[str, str]:
-    body = path.read_text().split("    steps:\n", 1)[1]
+def job_steps(job: str) -> dict[str, str]:
+    body = job.split("    steps:\n", 1)[1]
     return {block.splitlines()[0].removeprefix("      - name: "): block
             for block in re.split(r"(?=      - name: )", body) if block.strip()}
 
@@ -384,13 +394,20 @@ def run_fragment(step: str) -> str:
 
 class WorkflowTests(IsolatedEnvironmentTests):
     paths = tuple(ci_stage.ROOT / ".github" / "workflows" / name for name in ("ci.yml", "ui-e2e.yml"))
+    release_path = ci_stage.ROOT / ".github" / "workflows" / "release.yml"
 
     def test_first_deadlines_real_export_and_all_shell_fragments_parse(self) -> None:
-        for path, variable in zip(self.paths, ("CI_WORK_DEADLINE_MONOTONIC", "UI_E2E_JOB_WORK_DEADLINE_MONOTONIC")):
-            with self.subTest(path=path.name):
-                steps = workflow_steps(path)
+        ci_path, ui_path = self.paths
+        deadline_jobs = [
+            (ci_path, job_id, "CI_WORK_DEADLINE_MONOTONIC")
+            for job_id in ("linux-lint-and-rust", "macos-build-and-tests", "tvos-simulator-tests", "core-unit-tests")
+        ] + [(ui_path, "ui-e2e", "UI_E2E_JOB_WORK_DEADLINE_MONOTONIC")]
+        for path, job_id, variable in deadline_jobs:
+            with self.subTest(path=path.name, job=job_id):
+                job = workflow_job(path, job_id)
+                steps = job_steps(job)
                 first = next(iter(steps.values()))
-                self.assertIn("timeout-minutes: 60", path.read_text().split("    steps:", 1)[0])
+                self.assertIn("timeout-minutes: 60", job.split("    steps:", 1)[0])
                 for step in steps.values():
                     fragment = re.sub(r"\$\{\{.*?\}\}", "test-value", run_fragment(step))
                     if fragment:
@@ -410,11 +427,29 @@ class WorkflowTests(IsolatedEnvironmentTests):
                     self.assertLessEqual(float(value), time.monotonic() + 45 * 60)
 
     def test_cache_scope_version_paths_and_optional_failure(self) -> None:
-        for path in self.paths:
-            steps = workflow_steps(path)
-            for language, cache_path in (("Rust", "target"), ("Swift", ".build")):
-                restore = steps[f"Restore {language} compiled cache"]
-                save = steps[f"Save {language} compiled cache"]
+        ci_path, ui_path = self.paths
+        cache_specs = (
+            (ci_path, "linux-lint-and-rust", "Restore Linux Rust compiled cache",
+             "Save Linux Rust compiled cache", "Rust", "target",
+             "ci-linux-rust-v1-", "steps.cache-toolchains.outputs.rust"),
+            (ci_path, "macos-build-and-tests", "Restore Rust compiled cache",
+             "Save Rust compiled cache", "Rust", "target",
+             "ci-rust-v1-", "steps.cache-toolchains.outputs.rust"),
+            (ci_path, "core-unit-tests", "Restore Swift compiled cache",
+             "Save Swift compiled cache", "Swift", ".build",
+             "ci-swift-v1-", "steps.cache-swift-toolchain.outputs.swift"),
+            (ui_path, "ui-e2e", "Restore Rust compiled cache",
+             "Save Rust compiled cache", "Rust", "target",
+             "ui-rust-v1-", "steps.cache-toolchains.outputs.rust"),
+            (ui_path, "ui-e2e", "Restore Swift compiled cache",
+             "Save Swift compiled cache", "Swift", ".build",
+             "ui-swift-v1-", "steps.cache-toolchains.outputs.swift"),
+        )
+        for path, job_id, restore_name, save_name, language, cache_path, prefix, toolchain_expr in cache_specs:
+            with self.subTest(path=path.name, job=job_id, language=language):
+                steps = job_steps(workflow_job(path, job_id))
+                restore = steps[restore_name]
+                save = steps[save_name]
                 self.assertIn("uses: actions/cache/restore@v5", restore)
                 self.assertIn("uses: actions/cache/save@v5", save)
                 for block in (restore, save):
@@ -422,14 +457,15 @@ class WorkflowTests(IsolatedEnvironmentTests):
                     self.assertIn("continue-on-error: true", block)
                     self.assertIn(f"path: {cache_path}\n", block)
                 self.assertNotIn("event_name", restore)
-                self.assertNotIn("restore-keys:", restore)
-                self.assertIn("success() && github.event_name == 'push'", save)
+                self.assertIn("restore-keys:", restore)
+                restore_prefix = f"{prefix}${{{{ runner.os }}}}-${{{{ runner.arch }}}}-${{{{ {toolchain_expr} }}}}-"
+                self.assertIn(restore_prefix, restore.split("restore-keys:", 1)[1])
+                self.assertIn("github.event_name == 'push'", save)
                 self.assertIn("github.ref == format('refs/heads/{0}', github.event.repository.default_branch)", save)
                 for value in ("runner.os", "runner.arch", "hashFiles("):
                     self.assertIn(value, restore)
                 key = next(line for line in restore.splitlines() if "key: " in line)
-                namespace = "ci-" if path.name == "ci.yml" else "ui-${{ matrix.platform }}-"
-                self.assertIn(f"key: {namespace}{language.lower()}-v1-", key)
+                self.assertIn(f"key: {prefix}", key)
                 if language == "Rust":
                     for source in ("Cargo.lock", "Cargo.toml", "rust-toolchain.toml", "build.rs", "Protos/**"):
                         self.assertIn(source, key)
@@ -446,68 +482,111 @@ class WorkflowTests(IsolatedEnvironmentTests):
                         )
 
     def test_original_commands_order_concurrency_and_policies_are_preserved(self) -> None:
-        ci = self.paths[0].read_text()
-        originals = (
-            ("pre-commit", "scripts/pre-commit.sh"), ("tvos-build", "scripts/build.sh"),
-            ("macos-build", "scripts/build-macos.sh"), ("rust-build", "scripts/build-cache-server.sh"),
-            ("tvos-test-build", "scripts/build-for-testing.sh"), ("tvos-tests", "scripts/test-tvos-simulator.sh"),
-            ("macos-tests", "scripts/test-macos.sh"),
-            ("lan-probe", "bash scripts/test-lan-playback.sh"), ("rust-tests", "scripts/test-cache-server.sh"),
+        ci_path, ui_path = self.paths
+        linux = workflow_job(ci_path, "linux-lint-and-rust")
+        macos = workflow_job(ci_path, "macos-build-and-tests")
+        tvos = workflow_job(ci_path, "tvos-simulator-tests")
+        core = workflow_job(ci_path, "core-unit-tests")
+
+        linux_commands = (
+            ("helper-regressions", "python3 -m unittest discover -s scripts -p 'test_*.py' -v"),
+            ("rust-lint", "scripts/lint-rust.sh"),
+            ("rust-build", "scripts/build-cache-server.sh"),
+            ("rust-tests", "scripts/test-cache-server.sh"),
         )
-        offsets = []
-        for stage, command in originals:
-            offsets.append(ci.index(f"run: python3 scripts/ci-stage.py --stage {stage} -- {command}\n"))
-        self.assertEqual(offsets, sorted(offsets))
-        self.assertEqual(ci.count("run: python3 scripts/ci-stage.py --stage core-tests -- scripts/test.sh\n"), 1)
-        self.assertIn("--stage helper-regressions -- python3 -m unittest discover -s scripts -p 'test_*.py' -v", ci)
+        linux_offsets = [linux.index(f"--stage {stage} -- {command}") for stage, command in linux_commands]
+        self.assertEqual(linux_offsets, sorted(linux_offsets))
+        self.assertIn("--stage shell-lint --", linux)
+        self.assertIn("command -v shellcheck >/dev/null", linux)
+        self.assertIn("scripts/lint-shell.sh", linux)
+
+        macos_commands = (
+            ("swift-lint", "scripts/lint-swift-format.sh"),
+            ("macos-build", "scripts/build-macos.sh"),
+            ("macos-tests", "scripts/test-macos.sh"),
+            ("lan-probe", "bash scripts/test-lan-playback.sh"),
+            ("macos-rust-tests", "scripts/test-cache-server.sh"),
+        )
+        macos_offsets = [macos.index(f"run: python3 scripts/ci-stage.py --stage {stage} -- {command}\n")
+                         for stage, command in macos_commands]
+        self.assertEqual(macos_offsets, sorted(macos_offsets))
+
+        self.assertIn("run: python3 scripts/ci-stage.py --stage tvos-tests -- scripts/test-tvos-simulator.sh\n", tvos)
+        self.assertNotIn("scripts/build.sh", tvos)
+        self.assertNotIn("scripts/build-for-testing.sh", tvos)
+
+        self.assertEqual(core.count("run: python3 scripts/ci-stage.py --stage core-tests -- scripts/test.sh\n"), 1)
+
         for path in self.paths:
             text = path.read_text()
             self.assertIn("permissions:\n  contents: read\n", text)
             self.assertIn("  pull_request:\n  push:\n    branches: [master, main]\n  workflow_dispatch:", text)
             self.assertIn("  cancel-in-progress: true", text)
-        ui = self.paths[1].read_text()
+        ui = ui_path.read_text()
         self.assertIn("        platform: [macos, tvos]", ui)
         self.assertIn("      fail-fast: false", ui)
         self.assertIn('run: python3 scripts/ui-e2e.py --platform "${{ matrix.platform }}"', ui)
         self.assertIn("        run: scripts/build-cache-server.sh", ui)
 
-    def test_jobs_partition_all_stages_and_aggregate_both_results(self) -> None:
+        release = self.release_path.read_text()
+        self.assertIn("concurrency:\n  group: preview-release-${{ github.ref }}\n"
+                      "  cancel-in-progress: ${{ github.event_name == 'pull_request' }}", release)
+        self.assertNotIn("- 'Sources/**'", release)
+        self.assertNotIn("- 'CacheServer/RustCacheServer/**'", release)
+        self.assertIn("- '.github/workflows/release.yml'", release)
+        self.assertIn("- 'scripts/package-release.sh'", release)
+
+    def test_jobs_partition_all_stages_and_aggregate_all_results(self) -> None:
         path = self.paths[0]
-        apple = workflow_job(path, "apple-platforms")
+        linux = workflow_job(path, "linux-lint-and-rust")
+        macos = workflow_job(path, "macos-build-and-tests")
+        tvos = workflow_job(path, "tvos-simulator-tests")
         core = workflow_job(path, "core-unit-tests")
         media = workflow_job(path, "media-network")
         aggregate = workflow_job(path, "tvos-build-and-tests")
-        apple_stages = re.findall(r"python3 scripts/ci-stage.py --stage ([a-z-]+)", apple)
-        core_stages = re.findall(r"python3 scripts/ci-stage.py --stage ([a-z-]+)", core)
 
-        self.assertEqual(len(apple_stages), 13)
-        self.assertEqual(len(core_stages), 1)
-        self.assertEqual(set(apple_stages), set(ci_stage.APPLE_STAGES))
-        self.assertEqual(core_stages, ["core-tests"])
-        self.assertFalse(set(apple_stages) & set(core_stages))
-        self.assertEqual(set(apple_stages) | set(core_stages), set(ci_stage.STAGES))
-        self.assertNotIn("needs:", apple)
-        self.assertNotIn("needs:", core)
+        job_stage_groups = (
+            ("linux", linux, "ubuntu-24.04", ci_stage.LINUX_STAGES),
+            ("macos", macos, "macos-26", ci_stage.MACOS_STAGES),
+            ("tvos", tvos, "macos-26", ci_stage.TVOS_STAGES),
+            ("core", core, "macos-26", ci_stage.CORE_STAGES),
+        )
+        seen_stages: set[str] = set()
+        for group_name, job_text, runner, expected_stages in job_stage_groups:
+            with self.subTest(group=group_name):
+                actual = re.findall(r"python3 scripts/ci-stage.py --stage ([a-z-]+)", job_text)
+                self.assertEqual(tuple(actual), expected_stages)
+                self.assertIn(f"runs-on: {runner}", job_text)
+                self.assertNotIn("needs:", job_text)
+                self.assertIn("timeout-minutes: 60", job_text)
+                self.assertTrue(job_text.split("    steps:\n", 1)[1].startswith(
+                    "      - name: Establish CI work deadline\n"))
+                seen_stages.update(actual)
+
+        self.assertEqual(seen_stages, set(ci_stage.STAGES))
         self.assertNotIn("needs:", media)
-        self.assertTrue(core.split("    steps:\n", 1)[1].startswith(
-            "      - name: Establish CI work deadline\n"))
-        self.assertIn("timeout-minutes: 60", core)
 
         self.assertIn("name: tvOS build and tests", aggregate)
-        self.assertIn("needs: [apple-platforms, core-unit-tests, media-network]", aggregate)
+        self.assertIn(
+            "needs: [linux-lint-and-rust, macos-build-and-tests, tvos-simulator-tests, core-unit-tests, media-network]",
+            aggregate,
+        )
         self.assertIn("if: always()", aggregate)
         self.assertIn("runs-on: ubuntu-latest", aggregate)
         self.assertIn("timeout-minutes: 2", aggregate)
         self.assertNotIn("actions/checkout@", aggregate)
-        self.assertIn("APPLE_RESULT: ${{ needs.apple-platforms.result }}", aggregate)
-        self.assertIn("CORE_RESULT: ${{ needs.core-unit-tests.result }}", aggregate)
-        self.assertIn("MEDIA_RESULT: ${{ needs.media-network.result }}", aggregate)
-        self.assertIn('"$APPLE_RESULT" != "success"', aggregate)
-        self.assertIn('"$CORE_RESULT" != "success"', aggregate)
-        self.assertIn('"$MEDIA_RESULT" != "success"', aggregate)
+        for env_name, job_id in (
+            ("LINUX_RESULT", "linux-lint-and-rust"),
+            ("MACOS_RESULT", "macos-build-and-tests"),
+            ("TVOS_RESULT", "tvos-simulator-tests"),
+            ("CORE_RESULT", "core-unit-tests"),
+            ("MEDIA_RESULT", "media-network"),
+        ):
+            self.assertIn(f"{env_name}: ${{{{ needs.{job_id}.result }}}}", aggregate)
+            self.assertIn(f'"${env_name}" != "success"', aggregate)
 
-    def test_aggregate_script_accepts_only_three_success_results(self) -> None:
-        step = workflow_steps(self.paths[0])["Require all CI jobs to succeed"]
+    def test_aggregate_script_accepts_only_all_success_results(self) -> None:
+        step = job_steps(workflow_job(self.paths[0], "tvos-build-and-tests"))["Require all CI jobs to succeed"]
         fragment = run_fragment(step)
         safe_keys = {
             "PATH", "HOME", "USER", "LOGNAME", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "TZ",
@@ -517,40 +596,50 @@ class WorkflowTests(IsolatedEnvironmentTests):
         }
         safe_env = {key: value for key, value in os.environ.items() if key in safe_keys}
         safe_env.setdefault("PATH", os.defpath)
-        results = ("success", "failure", "cancelled", "skipped", "", "unknown")
+        env_names = ("LINUX_RESULT", "MACOS_RESULT", "TVOS_RESULT", "CORE_RESULT", "MEDIA_RESULT")
+        all_success = {name: "success" for name in env_names}
 
-        for apple_result in results:
-            for core_result in results:
-                for media_result in results:
-                    with self.subTest(apple=apple_result, core=core_result, media=media_result):
-                        completed = subprocess.run(
-                            ["bash", "-e", "-o", "pipefail", "-c", fragment],
-                            env={**safe_env, "APPLE_RESULT": apple_result, "CORE_RESULT": core_result,
-                                 "MEDIA_RESULT": media_result},
-                            capture_output=True, timeout=2, check=False,
-                        )
-                        self.assertEqual(completed.returncode == 0,
-                                         apple_result == "success" and core_result == "success"
-                                         and media_result == "success")
+        completed = subprocess.run(
+            ["bash", "-e", "-o", "pipefail", "-c", fragment],
+            env={**safe_env, **all_success},
+            capture_output=True, timeout=2, check=False,
+        )
+        self.assertEqual(completed.returncode, 0)
+
+        for failed_key in env_names:
+            for bad_value in ("failure", "cancelled", "skipped", "", "unknown"):
+                with self.subTest(key=failed_key, value=bad_value):
+                    completed = subprocess.run(
+                        ["bash", "-e", "-o", "pipefail", "-c", fragment],
+                        env={**safe_env, **all_success, failed_key: bad_value},
+                        capture_output=True, timeout=2, check=False,
+                    )
+                    self.assertNotEqual(completed.returncode, 0)
 
     def test_upload_is_always_and_exact_allowlist_is_under_aggregate_cap(self) -> None:
-        steps = workflow_steps(self.paths[0])
-        upload = steps["Upload bounded CI diagnostics"]
-        core_upload = steps["Upload bounded core diagnostics"]
-        summary = steps["Summarize bounded CI diagnostics"]
-        core_summary = steps["Summarize bounded core CI diagnostics"]
-        self.assertIn("if: always()", upload)
-        self.assertIn("if: always()", core_upload)
-        self.assertIn("if: always()", summary)
-        self.assertIn("if: always()", core_summary)
-        paths = re.findall(r"\$\{\{ env.CI_STAGE_ARTIFACT_DIR \}\}/([^\n]+)", upload)
-        expected = {f"{stage}.{suffix}" for stage in ci_stage.APPLE_STAGES for suffix in ("log", "json")}
-        self.assertEqual(set(paths), expected | {"summary.json"})
-        self.assertEqual(len(paths), len(expected) + 1)
-        core_paths = re.findall(r"\$\{\{ env.CI_STAGE_ARTIFACT_DIR \}\}/([^\n]+)", core_upload)
-        self.assertEqual(set(core_paths), {"core-tests.log", "core-tests.json", "summary.json"})
-        self.assertIn("--summary-group apple", summary)
-        self.assertIn("--summary-group core", core_summary)
+        ci_path = self.paths[0]
+        uploads = (
+            ("linux-lint-and-rust", "linux", "Summarize bounded Linux CI diagnostics",
+             "Upload bounded Linux diagnostics", ci_stage.LINUX_STAGES),
+            ("macos-build-and-tests", "macos", "Summarize bounded macOS CI diagnostics",
+             "Upload bounded macOS diagnostics", ci_stage.MACOS_STAGES),
+            ("tvos-simulator-tests", "tvos", "Summarize bounded tvOS CI diagnostics",
+             "Upload bounded tvOS diagnostics", ci_stage.TVOS_STAGES),
+            ("core-unit-tests", "core", "Summarize bounded core CI diagnostics",
+             "Upload bounded core diagnostics", ci_stage.CORE_STAGES),
+        )
+        for job_id, group_name, summary_name, upload_name, expected_stages in uploads:
+            with self.subTest(job=job_id):
+                steps = job_steps(workflow_job(ci_path, job_id))
+                summary = steps[summary_name]
+                upload = steps[upload_name]
+                self.assertIn("if: always()", summary)
+                self.assertIn("if: always()", upload)
+                self.assertIn(f"--summary-group {group_name}", summary)
+                paths = re.findall(r"\$\{\{ env.CI_STAGE_ARTIFACT_DIR \}\}/([^\n]+)", upload)
+                expected = {f"{stage}.{suffix}" for stage in expected_stages for suffix in ("log", "json")}
+                self.assertEqual(set(paths), expected | {"summary.json"})
+                self.assertEqual(len(paths), len(expected) + 1)
 
 
 if __name__ == "__main__":

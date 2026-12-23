@@ -14,8 +14,116 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  apple-platforms:
-    name: Apple platform build and tests
+  linux-lint-and-rust:
+    name: Linux lint and Rust cache server
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Establish CI work deadline
+        run: |
+          deadline="$(python3 -c 'import time; print(time.monotonic() + 45 * 60)')"
+          printf 'CI_WORK_DEADLINE_MONOTONIC=%s\n' "$deadline" >> "$GITHUB_ENV"
+          printf 'CI_STAGE_ARTIFACT_DIR=%s/ci-stage-artifacts\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
+
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Show Rust toolchain
+        timeout-minutes: 4
+        run: |
+          python3 scripts/ci-stage.py --stage toolchain-rust --timeout-seconds 180 -- bash -e -o pipefail -c '
+            rustc --version
+            cargo --version
+            cargo clippy --version
+          '
+
+      - name: Compute Linux Rust cache identity
+        id: cache-toolchains
+        timeout-minutes: 2
+        continue-on-error: true
+        run: |
+          rust="$(rustc -Vv)"
+          cargo="$(cargo -V)"
+          cc_version="$(cc --version | head -n 1)"
+          os_info="$(uname -srm)"
+          rust_key="$(printf '%s\n' "$rust" "$cargo" "$cc_version" "$os_info" | sha256sum | cut -d ' ' -f 1)"
+          printf 'rust=%s\n' "$rust_key" >> "$GITHUB_OUTPUT"
+
+      - name: Restore Linux Rust compiled cache
+        id: restore-rust
+        if: steps.cache-toolchains.outputs.rust != ''
+        uses: actions/cache/restore@v5
+        timeout-minutes: 2
+        continue-on-error: true
+        env:
+          SEGMENT_DOWNLOAD_TIMEOUT_MINS: 1
+        with:
+          path: target
+          key: ci-linux-rust-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.cache-toolchains.outputs.rust }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', '.cargo/**', 'CacheServer/RustCacheServer/Cargo.toml', 'CacheServer/RustCacheServer/build.rs', 'CacheServer/RustCacheServer/src/**', 'CacheServer/RustCacheServer/tests/**', 'Sources/TVOSNetPlayerCacheClient/Protos/**', 'scripts/build-cache-server.sh', 'scripts/test-cache-server.sh', 'scripts/lint-rust.sh') }}
+          restore-keys: |
+            ci-linux-rust-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.cache-toolchains.outputs.rust }}-
+
+      - name: Run CI helper regression tests
+        run: python3 scripts/ci-stage.py --stage helper-regressions -- python3 -m unittest discover -s scripts -p 'test_*.py' -v
+
+      - name: Run shell lint
+        run: |
+          python3 scripts/ci-stage.py --stage shell-lint -- bash -e -o pipefail -c '
+            command -v shellcheck >/dev/null
+            scripts/lint-shell.sh
+          '
+
+      - name: Run Rust lint
+        run: python3 scripts/ci-stage.py --stage rust-lint -- scripts/lint-rust.sh
+
+      - name: Build LAN cache server
+        run: python3 scripts/ci-stage.py --stage rust-build -- scripts/build-cache-server.sh
+
+      - name: Run LAN cache server tests
+        run: python3 scripts/ci-stage.py --stage rust-tests -- scripts/test-cache-server.sh
+
+      - name: Summarize bounded Linux CI diagnostics
+        if: always()
+        timeout-minutes: 1
+        env:
+          CI_RUST_CACHE_OUTCOME: ${{ steps.restore-rust.outcome }}
+          CI_RUST_CACHE_HIT: ${{ steps.restore-rust.outputs.cache-hit }}
+        run: python3 scripts/ci-stage.py --summarize --summary-group linux
+
+      - name: Upload bounded Linux diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        timeout-minutes: 3
+        with:
+          name: ci-linux-stages-${{ github.run_id }}
+          path: |
+            ${{ env.CI_STAGE_ARTIFACT_DIR }}/toolchain-rust.log
+            ${{ env.CI_STAGE_ARTIFACT_DIR }}/toolchain-rust.json
+            ${{ env.CI_STAGE_ARTIFACT_DIR }}/helper-regressions.log
+            ${{ env.CI_STAGE_ARTIFACT_DIR }}/helper-regressions.json
+            ${{ env.CI_STAGE_ARTIFACT_DIR }}/shell-lint.log
+            ${{ env.CI_STAGE_ARTIFACT_DIR }}/shell-lint.json
+            ${{ env.CI_STAGE_ARTIFACT_DIR }}/rust-lint.log
+            ${{ env.CI_STAGE_ARTIFACT_DIR }}/rust-lint.json
+            ${{ env.CI_STAGE_ARTIFACT_DIR }}/rust-build.log
+            ${{ env.CI_STAGE_ARTIFACT_DIR }}/rust-build.json
+            ${{ env.CI_STAGE_ARTIFACT_DIR }}/rust-tests.log
+            ${{ env.CI_STAGE_ARTIFACT_DIR }}/rust-tests.json
+            ${{ env.CI_STAGE_ARTIFACT_DIR }}/summary.json
+          if-no-files-found: warn
+          retention-days: 3
+
+      - name: Save Linux Rust compiled cache
+        if: success() && github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && steps.restore-rust.outputs.cache-primary-key != '' && steps.restore-rust.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        timeout-minutes: 2
+        continue-on-error: true
+        with:
+          path: target
+          key: ${{ steps.restore-rust.outputs.cache-primary-key }}
+
+  macos-build-and-tests:
+    name: macOS build and tests
     runs-on: macos-26
     timeout-minutes: 60
     steps:
@@ -36,22 +144,12 @@ jobs:
             xcodebuild -showsdks
           '
 
-      - name: Install shellcheck
-        timeout-minutes: 6
-        run: |
-          python3 scripts/ci-stage.py --stage install-shellcheck --timeout-seconds 300 -- bash -e -o pipefail -c '
-            if ! command -v shellcheck >/dev/null 2>&1; then
-              brew install shellcheck
-            fi
-          '
-
       - name: Show Rust toolchain
         timeout-minutes: 3
         run: |
           python3 scripts/ci-stage.py --stage toolchain-rust --timeout-seconds 120 -- bash -e -o pipefail -c '
             rustc --version
             cargo --version
-            cargo clippy --version
           '
 
       - name: Compute compiled cache identities
@@ -81,78 +179,57 @@ jobs:
         with:
           path: target
           key: ci-rust-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.cache-toolchains.outputs.rust }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', '.cargo/**', 'CacheServer/RustCacheServer/Cargo.toml', 'CacheServer/RustCacheServer/build.rs', 'CacheServer/RustCacheServer/src/**', 'CacheServer/RustCacheServer/tests/**', 'Sources/TVOSNetPlayerCacheClient/Protos/**', 'scripts/build-cache-server.sh', 'scripts/test-cache-server.sh', 'scripts/lint-rust.sh') }}
+          restore-keys: |
+            ci-rust-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.cache-toolchains.outputs.rust }}-
 
-      - name: Run CI helper regression tests
-        run: python3 scripts/ci-stage.py --stage helper-regressions -- python3 -m unittest discover -s scripts -p 'test_*.py' -v
-
-      - name: Run pre-commit checks
-        run: python3 scripts/ci-stage.py --stage pre-commit -- scripts/pre-commit.sh
-
-      - name: Build tvOS simulator app
-        run: python3 scripts/ci-stage.py --stage tvos-build -- scripts/build.sh
+      - name: Run Swift format lint
+        run: python3 scripts/ci-stage.py --stage swift-lint -- scripts/lint-swift-format.sh
 
       - name: Build macOS app
+        env:
+          LOCAL_BUILD_MODE: isolated
         run: python3 scripts/ci-stage.py --stage macos-build -- scripts/build-macos.sh
-
-      - name: Build LAN cache server
-        run: python3 scripts/ci-stage.py --stage rust-build -- scripts/build-cache-server.sh
-
-      - name: Build tvOS XCTest bundle
-        run: python3 scripts/ci-stage.py --stage tvos-test-build -- scripts/build-for-testing.sh
-
-      - name: Run tvOS XCTest target
-        run: python3 scripts/ci-stage.py --stage tvos-tests -- scripts/test-tvos-simulator.sh
 
       - name: Run macOS XCTest target
         run: python3 scripts/ci-stage.py --stage macos-tests -- scripts/test-macos.sh
 
       - name: Build and self-test LAN AVPlayer probe
+        env:
+          LOCAL_BUILD_MODE: isolated
         run: python3 scripts/ci-stage.py --stage lan-probe -- bash scripts/test-lan-playback.sh
 
-      - name: Run LAN cache server integration tests
-        run: python3 scripts/ci-stage.py --stage rust-tests -- scripts/test-cache-server.sh
+      - name: Run macOS LAN cache server tests
+        run: python3 scripts/ci-stage.py --stage macos-rust-tests -- scripts/test-cache-server.sh
 
-      - name: Summarize bounded CI diagnostics
+      - name: Summarize bounded macOS CI diagnostics
         if: always()
         timeout-minutes: 1
         env:
           CI_RUST_CACHE_OUTCOME: ${{ steps.restore-rust.outcome }}
           CI_RUST_CACHE_HIT: ${{ steps.restore-rust.outputs.cache-hit }}
-        run: python3 scripts/ci-stage.py --summarize --summary-group apple
+        run: python3 scripts/ci-stage.py --summarize --summary-group macos
 
-      - name: Upload bounded CI diagnostics
+      - name: Upload bounded macOS diagnostics
         if: always()
         uses: actions/upload-artifact@v4
         timeout-minutes: 3
         with:
-          name: ci-stages-${{ github.run_id }}
+          name: ci-macos-stages-${{ github.run_id }}
           path: |
             ${{ env.CI_STAGE_ARTIFACT_DIR }}/toolchain-apple.log
             ${{ env.CI_STAGE_ARTIFACT_DIR }}/toolchain-apple.json
-            ${{ env.CI_STAGE_ARTIFACT_DIR }}/install-shellcheck.log
-            ${{ env.CI_STAGE_ARTIFACT_DIR }}/install-shellcheck.json
             ${{ env.CI_STAGE_ARTIFACT_DIR }}/toolchain-rust.log
             ${{ env.CI_STAGE_ARTIFACT_DIR }}/toolchain-rust.json
-            ${{ env.CI_STAGE_ARTIFACT_DIR }}/helper-regressions.log
-            ${{ env.CI_STAGE_ARTIFACT_DIR }}/helper-regressions.json
-            ${{ env.CI_STAGE_ARTIFACT_DIR }}/pre-commit.log
-            ${{ env.CI_STAGE_ARTIFACT_DIR }}/pre-commit.json
-            ${{ env.CI_STAGE_ARTIFACT_DIR }}/tvos-build.log
-            ${{ env.CI_STAGE_ARTIFACT_DIR }}/tvos-build.json
+            ${{ env.CI_STAGE_ARTIFACT_DIR }}/swift-lint.log
+            ${{ env.CI_STAGE_ARTIFACT_DIR }}/swift-lint.json
             ${{ env.CI_STAGE_ARTIFACT_DIR }}/macos-build.log
             ${{ env.CI_STAGE_ARTIFACT_DIR }}/macos-build.json
-            ${{ env.CI_STAGE_ARTIFACT_DIR }}/rust-build.log
-            ${{ env.CI_STAGE_ARTIFACT_DIR }}/rust-build.json
-            ${{ env.CI_STAGE_ARTIFACT_DIR }}/tvos-test-build.log
-            ${{ env.CI_STAGE_ARTIFACT_DIR }}/tvos-test-build.json
-            ${{ env.CI_STAGE_ARTIFACT_DIR }}/tvos-tests.log
-            ${{ env.CI_STAGE_ARTIFACT_DIR }}/tvos-tests.json
             ${{ env.CI_STAGE_ARTIFACT_DIR }}/macos-tests.log
             ${{ env.CI_STAGE_ARTIFACT_DIR }}/macos-tests.json
             ${{ env.CI_STAGE_ARTIFACT_DIR }}/lan-probe.log
             ${{ env.CI_STAGE_ARTIFACT_DIR }}/lan-probe.json
-            ${{ env.CI_STAGE_ARTIFACT_DIR }}/rust-tests.log
-            ${{ env.CI_STAGE_ARTIFACT_DIR }}/rust-tests.json
+            ${{ env.CI_STAGE_ARTIFACT_DIR }}/macos-rust-tests.log
+            ${{ env.CI_STAGE_ARTIFACT_DIR }}/macos-rust-tests.json
             ${{ env.CI_STAGE_ARTIFACT_DIR }}/summary.json
           if-no-files-found: warn
           retention-days: 3
@@ -165,6 +242,51 @@ jobs:
         with:
           path: target
           key: ${{ steps.restore-rust.outputs.cache-primary-key }}
+
+  tvos-simulator-tests:
+    name: tvOS simulator tests
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - name: Establish CI work deadline
+        run: |
+          deadline="$(python3 -c 'import time; print(time.monotonic() + 45 * 60)')"
+          printf 'CI_WORK_DEADLINE_MONOTONIC=%s\n' "$deadline" >> "$GITHUB_ENV"
+          printf 'CI_STAGE_ARTIFACT_DIR=%s/ci-stage-artifacts\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
+
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Show Xcode toolchain
+        timeout-minutes: 3
+        run: |
+          python3 scripts/ci-stage.py --stage toolchain-apple --timeout-seconds 120 -- bash -e -o pipefail -c '
+            xcodebuild -version
+            xcodebuild -showsdks
+          '
+
+      - name: Build and run tvOS XCTest target
+        run: python3 scripts/ci-stage.py --stage tvos-tests -- scripts/test-tvos-simulator.sh
+
+      - name: Summarize bounded tvOS CI diagnostics
+        if: always()
+        timeout-minutes: 1
+        run: python3 scripts/ci-stage.py --summarize --summary-group tvos
+
+      - name: Upload bounded tvOS diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        timeout-minutes: 3
+        with:
+          name: ci-tvos-stages-${{ github.run_id }}
+          path: |
+            ${{ env.CI_STAGE_ARTIFACT_DIR }}/toolchain-apple.log
+            ${{ env.CI_STAGE_ARTIFACT_DIR }}/toolchain-apple.json
+            ${{ env.CI_STAGE_ARTIFACT_DIR }}/tvos-tests.log
+            ${{ env.CI_STAGE_ARTIFACT_DIR }}/tvos-tests.json
+            ${{ env.CI_STAGE_ARTIFACT_DIR }}/summary.json
+          if-no-files-found: warn
+          retention-days: 3
 
   core-unit-tests:
     name: Core unit tests
@@ -206,6 +328,8 @@ jobs:
         with:
           path: .build
           key: ci-swift-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.cache-swift-toolchain.outputs.swift }}-${{ hashFiles('Package.swift', 'Package.resolved', 'Vendor/**', 'Sources/**', 'Tests/**', 'scripts/test.sh', 'scripts/ui-e2e.py') }}
+          restore-keys: |
+            ci-swift-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.cache-swift-toolchain.outputs.swift }}-
 
       - name: Run core unit tests
         run: python3 scripts/ci-stage.py --stage core-tests -- scripts/test.sh
@@ -307,6 +431,8 @@ jobs:
         with:
           path: target
           key: media-rust-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.media-toolchain.outputs.toolchain }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', '.cargo/**', 'CacheServer/RustCacheServer/Cargo.toml', 'CacheServer/RustCacheServer/build.rs', 'CacheServer/RustCacheServer/src/**', 'CacheServer/RustCacheServer/tests/**', 'Sources/TVOSNetPlayerCacheClient/Protos/**', 'scripts/local_build.py', 'scripts/media-network-e2e.py', 'scripts/test_media_network_e2e.py', 'scripts/probe-lan-playback.swift') }}
+          restore-keys: |
+            media-rust-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.media-toolchain.outputs.toolchain }}-
 
       - name: Run native media network acceptance
         timeout-minutes: 52
@@ -347,18 +473,21 @@ jobs:
 
   tvos-build-and-tests:
     name: tvOS build and tests
-    needs: [apple-platforms, core-unit-tests, media-network]
+    needs: [linux-lint-and-rust, macos-build-and-tests, tvos-simulator-tests, core-unit-tests, media-network]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
       - name: Require all CI jobs to succeed
         env:
-          APPLE_RESULT: ${{ needs.apple-platforms.result }}
+          LINUX_RESULT: ${{ needs.linux-lint-and-rust.result }}
+          MACOS_RESULT: ${{ needs.macos-build-and-tests.result }}
+          TVOS_RESULT: ${{ needs.tvos-simulator-tests.result }}
           CORE_RESULT: ${{ needs.core-unit-tests.result }}
           MEDIA_RESULT: ${{ needs.media-network.result }}
         run: |
-          if [[ "$APPLE_RESULT" != "success" || "$CORE_RESULT" != "success" || "$MEDIA_RESULT" != "success" ]]; then
-            printf 'Required CI jobs did not all succeed (apple=%s, core=%s, media=%s).\n' "$APPLE_RESULT" "$CORE_RESULT" "$MEDIA_RESULT" >&2
+          if [[ "$LINUX_RESULT" != "success" || "$MACOS_RESULT" != "success" || "$TVOS_RESULT" != "success" || "$CORE_RESULT" != "success" || "$MEDIA_RESULT" != "success" ]]; then
+            printf 'Required CI jobs did not all succeed (linux=%s, macos=%s, tvos=%s, core=%s, media=%s).\n' \
+              "$LINUX_RESULT" "$MACOS_RESULT" "$TVOS_RESULT" "$CORE_RESULT" "$MEDIA_RESULT" >&2
             exit 1
           fi

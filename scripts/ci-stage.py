@@ -17,14 +17,31 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parent.parent
-STAGES = (
-    "toolchain-apple", "install-shellcheck", "toolchain-rust", "helper-regressions",
-    "pre-commit", "tvos-build", "macos-build", "rust-build", "tvos-test-build",
-    "tvos-tests", "core-tests", "macos-tests", "lan-probe", "rust-tests",
+LINUX_STAGES = (
+    "toolchain-rust", "helper-regressions", "shell-lint",
+    "rust-lint", "rust-build", "rust-tests",
+)
+MACOS_STAGES = (
+    "toolchain-apple", "toolchain-rust", "swift-lint",
+    "macos-build", "macos-tests", "lan-probe", "macos-rust-tests",
+)
+TVOS_STAGES = (
+    "toolchain-apple", "tvos-tests",
 )
 CORE_STAGES = ("core-tests",)
-APPLE_STAGES = tuple(stage for stage in STAGES if stage not in CORE_STAGES)
-SUMMARY_GROUPS = {"all": STAGES, "apple": APPLE_STAGES, "core": CORE_STAGES}
+STAGES = (
+    "toolchain-apple", "toolchain-rust", "helper-regressions",
+    "shell-lint", "swift-lint", "rust-lint",
+    "macos-build", "rust-build", "tvos-tests",
+    "core-tests", "macos-tests", "lan-probe", "rust-tests", "macos-rust-tests",
+)
+SUMMARY_GROUPS = {
+    "all": STAGES,
+    "linux": LINUX_STAGES,
+    "macos": MACOS_STAGES,
+    "tvos": TVOS_STAGES,
+    "core": CORE_STAGES,
+}
 MAX_LOG_BYTES = 512 * 1024
 HEAD_BYTES = 64 * 1024
 MAX_JSON_BYTES = 4096
