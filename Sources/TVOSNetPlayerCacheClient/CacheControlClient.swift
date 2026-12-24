@@ -142,8 +142,29 @@ public struct CacheControlClientRevisionConflict: Error, Equatable, Sendable {
     public init() {}
 }
 
-public struct CacheControlClientBusy: Error, Equatable, Sendable {
-    public init() {}
+public struct CacheControlClientBusy: Error, LocalizedError, Equatable, Sendable {
+    public let message: String?
+
+    public init(message: String? = nil) {
+        let trimmed = message?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        self.message = trimmed.isEmpty ? nil : trimmed
+    }
+
+    public var errorDescription: String? {
+        message ?? "The cache server is busy. Try again."
+    }
+}
+
+public struct CacheControlClientServerError: Error, LocalizedError, Equatable, Sendable {
+    public let message: String
+
+    public init(message: String) {
+        self.message = message
+    }
+
+    public var errorDescription: String? {
+        message
+    }
 }
 
 public enum CacheControlClientInvalidRequest: Error, Equatable, Sendable {

@@ -108,10 +108,19 @@ public struct BilibiliTaskResultSummary: Equatable, Sendable {
 public struct BilibiliPgcPlaybackTarget: Equatable, Sendable {
     public let taskID: String
     public let candidateSelectionID: String
+    public let candidateSourceKind: String
+    public let candidateContentID: String
 
-    public init(taskID: String, candidateSelectionID: String) {
+    public init(
+        taskID: String,
+        candidateSelectionID: String,
+        candidateSourceKind: String = "",
+        candidateContentID: String = ""
+    ) {
         self.taskID = taskID
         self.candidateSelectionID = candidateSelectionID
+        self.candidateSourceKind = candidateSourceKind
+        self.candidateContentID = candidateContentID
     }
 }
 
@@ -159,6 +168,8 @@ public enum BilibiliCandidateSelectionMode: String, CaseIterable, Identifiable, 
 public struct BilibiliTaskResultPresentation: Identifiable, Equatable, Sendable {
     public let id: String
     public let selectionID: String
+    public let sourceKind: String
+    public let contentID: String
     public let title: String
     public let subtitle: String
     public let state: String
@@ -2680,7 +2691,60 @@ public final class BilibiliTaskViewModel: ObservableObject {
         if preservePgcSnapshot {
             requiresExplicitCandidateSelection = true
         }
-        return BilibiliPgcPlaybackTarget(taskID: task.id, candidateSelectionID: candidate.selectionID)
+        return BilibiliPgcPlaybackTarget(
+            taskID: task.id,
+            candidateSelectionID: candidate.selectionID,
+            candidateSourceKind: candidate.sourceKind,
+            candidateContentID: candidate.contentID
+        )
+    }
+
+    public func readyPgcPlaybackResult(
+        for target: BilibiliPgcPlaybackTarget
+    ) -> BilibiliTaskResultPresentation? {
+        guard currentTask?.id == target.taskID else {
+            return nil
+        }
+
+        let readyResults = taskResults.filter {
+            ($0.isReady || $0.isCached) && playableURL(for: $0) != nil
+        }
+        guard !readyResults.isEmpty else {
+            return nil
+        }
+
+        if !target.candidateSelectionID.isEmpty,
+            let exactSelectionMatch = readyResults.first(where: {
+                $0.selectionID == target.candidateSelectionID
+            })
+        {
+            return exactSelectionMatch
+        }
+
+        if !target.candidateSourceKind.isEmpty,
+            !target.candidateContentID.isEmpty,
+            let subjectMatch = readyResults.first(where: {
+                $0.sourceKind == target.candidateSourceKind
+                    && $0.contentID == target.candidateContentID
+            })
+        {
+            return subjectMatch
+        }
+
+        if taskResults.count == 1,
+            let only = readyResults.first,
+            only.selectionID.isEmpty || only.selectionID == only.id,
+            only.sourceKind.isEmpty
+                || target.candidateSourceKind.isEmpty
+                || only.sourceKind == target.candidateSourceKind,
+            only.contentID.isEmpty
+                || target.candidateContentID.isEmpty
+                || only.contentID == target.candidateContentID
+        {
+            return only
+        }
+
+        return nil
     }
 
     public func resolvedPgcEpisode(
@@ -5457,6 +5521,8 @@ private extension CacheTask {
             BilibiliTaskResultPresentation(
                 id: item.id,
                 selectionID: item.selectionID,
+                sourceKind: item.sourceKind,
+                contentID: item.contentID,
                 title: item.displayTitle,
                 subtitle: item.subtitle,
                 state: item.state,
@@ -5830,6 +5896,8 @@ private extension CacheTaskResult {
         return BilibiliTaskResultPresentation(
             id: id,
             selectionID: id,
+            sourceKind: subject?.kind ?? "",
+            contentID: subject?.id ?? "",
             title: title,
             subtitle: subtitle,
             state: state,

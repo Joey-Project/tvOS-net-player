@@ -130,6 +130,36 @@ final class MediaDirectorySettingsViewModelTests: XCTestCase {
     }
 
     @MainActor
+    func testFolderBrowserSurfacesSpecificBusyAndServerErrorMessages() async {
+        let busyDetail =
+            "This media location is busy or waiting on folder access permissions. Try again or check server permissions."
+        let timeoutDetail =
+            "Folder listing timed out. Check macOS folder permissions (Full Disk Access) or try a smaller folder."
+        let client = MediaDirectorySettingsClient(
+            settings: [settingsSnapshot(revision: 1, allowed: ["/srv/media", "/srv/external"])],
+            folderErrors: [
+                "/srv/media": CacheControlClientBusy(message: busyDetail),
+                "/srv/external": CacheControlClientServerError(message: timeoutDetail),
+            ]
+        )
+        let model = MediaDirectorySettingsViewModel(endpoint: endpoint, client: client)
+
+        await model.load()
+        XCTAssertEqual(model.folderBrowserErrorMessage, busyDetail)
+
+        await model.openFolder("/srv/external")
+        XCTAssertEqual(model.folderBrowserErrorMessage, timeoutDetail)
+
+        let genericBusyClient = MediaDirectorySettingsClient(
+            settings: [settingsSnapshot(revision: 1, allowed: ["/srv/media"])],
+            folderErrors: ["/srv/media": CacheControlClientBusy()]
+        )
+        let genericBusyModel = MediaDirectorySettingsViewModel(endpoint: endpoint, client: genericBusyClient)
+        await genericBusyModel.load()
+        XCTAssertEqual(genericBusyModel.folderBrowserErrorMessage, "The cache server is busy. Try again.")
+    }
+
+    @MainActor
     func testAddRequiresAbsolutePathAtOrBeneathAllowedBase() async {
         let client = MediaDirectorySettingsClient(
             settings: [settingsSnapshot(revision: 1, allowed: ["/srv/media"])]
@@ -284,6 +314,7 @@ private actor MediaDirectorySettingsClient: CacheControlClient {
     private var currentSettings: MediaDirectorySettingsSnapshot?
     private let updateOutcome: UpdateOutcome
     private let folderPages: [String: [String: MediaDirectoryChildrenPage]]
+    private let folderErrors: [String: Error]
     private let folderBrowsingUnsupported: Bool
     private(set) var settingsCallCount = 0
     private(set) var updateRequests: [UpdateMediaDirectorySettingsRequest] = []
@@ -303,6 +334,7 @@ private actor MediaDirectorySettingsClient: CacheControlClient {
         settings: [MediaDirectorySettingsSnapshot] = [],
         updateOutcome: UpdateOutcome = .busy,
         folderPages: [String: [String: MediaDirectoryChildrenPage]] = [:],
+        folderErrors: [String: Error] = [:],
         folderBrowsingUnsupported: Bool = false
     ) {
         self.serverInfo = serverInfo
@@ -310,6 +342,7 @@ private actor MediaDirectorySettingsClient: CacheControlClient {
         currentSettings = settings.first
         self.updateOutcome = updateOutcome
         self.folderPages = folderPages
+        self.folderErrors = folderErrors
         self.folderBrowsingUnsupported = folderBrowsingUnsupported
     }
 
@@ -390,6 +423,9 @@ private actor MediaDirectorySettingsClient: CacheControlClient {
         folderRequests.append(FolderRequest(path: path, afterName: afterName, pageSize: pageSize))
         if folderBrowsingUnsupported {
             throw CacheControlClientUnsupportedOperation.mediaDirectoryFolderBrowsing
+        }
+        if let folderError = folderErrors[path] {
+            throw folderError
         }
         return folderPages[path]?[afterName ?? ""]
             ?? MediaDirectoryChildrenPage(

@@ -15,6 +15,20 @@ pub(crate) struct MediaDirectoryChild {
     pub(crate) path: PathBuf,
 }
 
+pub(crate) fn resolve_allowed_base_index(
+    allowed_bases: &[PathBuf],
+    requested_path: &str,
+) -> io::Result<usize> {
+    let path = parse_absolute_path(requested_path)?;
+    allowed_bases
+        .iter()
+        .enumerate()
+        .filter(|(_, base)| path.starts_with(base))
+        .max_by_key(|(_, base)| base.components().count())
+        .map(|(index, _)| index)
+        .ok_or_else(invalid_path)
+}
+
 pub(crate) fn list_immediate_directories(
     allowed_bases: &[PathBuf],
     requested_path: &str,
@@ -23,11 +37,8 @@ pub(crate) fn list_immediate_directories(
 ) -> io::Result<(Vec<MediaDirectoryChild>, Option<String>)> {
     let path = parse_absolute_path(requested_path)?;
     validate_cursor(after_name)?;
-    let base = allowed_bases
-        .iter()
-        .filter(|base| path.starts_with(base))
-        .max_by_key(|base| base.components().count())
-        .ok_or_else(invalid_path)?;
+    let base_index = resolve_allowed_base_index(allowed_bases, requested_path)?;
+    let base = &allowed_bases[base_index];
     let relative_path = path.strip_prefix(base).map_err(|_| invalid_path())?;
     let directory = open_directory_beneath(base, relative_path)?;
     let page_size = match requested_page_size {

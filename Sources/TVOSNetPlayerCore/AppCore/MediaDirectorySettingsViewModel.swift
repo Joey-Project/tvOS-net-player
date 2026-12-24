@@ -358,8 +358,8 @@ public final class MediaDirectorySettingsViewModel: ObservableObject {
     }
 
     private static func message(for error: Error) -> String {
-        if error is CacheControlClientBusy {
-            return "The cache server is busy. Try again."
+        if let busy = error as? CacheControlClientBusy {
+            return busy.message ?? "The cache server is busy. Try again."
         }
         if let unsupported = error as? CacheControlClientUnsupportedOperation,
             unsupported == .mediaDirectorySettings

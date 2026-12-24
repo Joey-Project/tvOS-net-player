@@ -176,8 +176,7 @@ struct ContentView: View {
     private struct PendingPgcPlayback {
         let launchID: UUID
         let title: BilibiliPgcTitle
-        let taskID: String
-        let candidateSelectionID: String
+        let target: BilibiliPgcPlaybackTarget
         let endpoint: CacheServerEndpoint
         let returnTab: HomeTab
         let returnFocus: FocusedControl
@@ -1073,8 +1072,7 @@ struct ContentView: View {
         pendingPgcPlayback = PendingPgcPlayback(
             launchID: requestID,
             title: title,
-            taskID: target.taskID,
-            candidateSelectionID: target.candidateSelectionID,
+            target: target,
             endpoint: endpoint,
             returnTab: returnTab,
             returnFocus: returnFocus,
@@ -2993,23 +2991,21 @@ struct ContentView: View {
             }
             return
         }
-        guard bilibiliModel.currentTask?.id == pending.taskID else {
+        guard bilibiliModel.currentTask?.id == pending.target.taskID else {
             if bilibiliModel.currentTask != nil {
                 pendingPgcPlayback = nil
             }
             return
         }
 
-        if let result = bilibiliModel.taskResults.first(where: {
-            $0.selectionID == pending.candidateSelectionID && ($0.isReady || $0.isCached)
-        }), bilibiliModel.playableURL(for: result) != nil {
+        if let result = bilibiliModel.readyPgcPlaybackResult(for: pending.target) {
             pendingPgcPlayback = nil
             Task {
                 guard pgcPlaybackAutoLaunchID == pending.launchID,
                     activeFullscreen == expectedRoute,
                     selectedHomeTab == pending.returnTab,
                     cacheModel.bilibiliPgcBrowseEndpoint == pending.endpoint,
-                    bilibiliModel.currentTask?.id == pending.taskID,
+                    bilibiliModel.currentTask?.id == pending.target.taskID,
                     model.manualInteractionSequence == pending.manualInteractionSequence
                 else {
                     if pgcPlaybackAutoLaunchID == pending.launchID {
