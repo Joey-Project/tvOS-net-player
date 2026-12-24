@@ -127,7 +127,13 @@ public final class GRPCCacheControlClient: CacheControlClient {
         } catch let error as RPCError where error.code == .aborted {
             throw CacheControlClientRevisionConflict()
         } catch let error as RPCError where error.code == .resourceExhausted {
-            throw CacheControlClientBusy()
+            throw CacheControlClientBusy(message: error.message)
+        } catch let error as RPCError {
+            let trimmed = error.message.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                throw CacheControlClientServerError(message: trimmed)
+            }
+            throw error
         }
     }
 
@@ -159,7 +165,13 @@ public final class GRPCCacheControlClient: CacheControlClient {
         } catch let error as RPCError where error.code == .unimplemented {
             throw CacheControlClientUnsupportedOperation.mediaDirectoryFolderBrowsing
         } catch let error as RPCError where error.code == .resourceExhausted {
-            throw CacheControlClientBusy()
+            throw CacheControlClientBusy(message: error.message)
+        } catch let error as RPCError {
+            let trimmed = error.message.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                throw CacheControlClientServerError(message: trimmed)
+            }
+            throw error
         }
     }
 

@@ -23,20 +23,33 @@ const MAX_REQUEST_BYTES: usize = 64 * 1024;
 const ADMISSION_TIMEOUT: Duration = Duration::from_secs(1);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const BROWSE_TIMEOUT: Duration = Duration::from_secs(3);
+const MAX_CONCURRENT_BROWSES_PER_ROOT: usize = 2;
+
+#[cfg(target_os = "macos")]
+const BROWSE_TIMEOUT_MESSAGE: &str = "Folder listing timed out. Check macOS folder permissions (Full Disk Access) or try a smaller folder.";
+
+#[cfg(not(target_os = "macos"))]
+const BROWSE_TIMEOUT_MESSAGE: &str =
+    "Folder listing timed out. Check folder permissions or try a smaller folder.";
+
+const BROWSE_BUSY_MESSAGE: &str = "This media location is busy or waiting on folder access permissions. Try again or check server permissions.";
 
 #[derive(Clone)]
 pub(crate) struct MediaDirectoryControl {
     store: Arc<MediaDirectorySettingsStore>,
     writer: Arc<Semaphore>,
-    browser: Arc<Semaphore>,
+    browsers: Arc<Vec<Arc<Semaphore>>>,
 }
 
 impl MediaDirectoryControl {
     pub(crate) fn new(store: MediaDirectorySettingsStore) -> Self {
+        let browsers = (0..store.allowed_base_dirs().len())
+            .map(|_| Arc::new(Semaphore::new(MAX_CONCURRENT_BROWSES_PER_ROOT)))
+            .collect();
         Self {
             store: Arc::new(store),
             writer: Arc::new(Semaphore::new(1)),
-            browser: Arc::new(Semaphore::new(2)),
+            browsers: Arc::new(browsers),
         }
     }
 
@@ -63,11 +76,19 @@ impl MediaDirectoryControl {
                 "Media directory browse request exceeds the size limit.",
             ));
         }
-        let permit = timeout(ADMISSION_TIMEOUT, Arc::clone(&self.browser).acquire_owned())
-            .await
-            .map_err(|_| Status::resource_exhausted("Media directory browsing is busy."))?
-            .map_err(|_| Status::unavailable("Media directory browsing is unavailable."))?;
         let allowed_bases = self.store.allowed_base_dirs().to_vec();
+        let base_index =
+            media_directory_browser::resolve_allowed_base_index(&allowed_bases, &request.path)
+                .map_err(map_browse_error)?;
+        let browser = self
+            .browsers
+            .get(base_index)
+            .cloned()
+            .ok_or_else(|| Status::unavailable("Media directory browsing is unavailable."))?;
+        let permit = timeout(ADMISSION_TIMEOUT, browser.acquire_owned())
+            .await
+            .map_err(|_| Status::resource_exhausted(BROWSE_BUSY_MESSAGE))?
+            .map_err(|_| Status::unavailable("Media directory browsing is unavailable."))?;
         let result = timeout(
             BROWSE_TIMEOUT,
             tokio::task::spawn_blocking(move || {
@@ -81,7 +102,7 @@ impl MediaDirectoryControl {
             }),
         )
         .await
-        .map_err(|_| Status::deadline_exceeded("Folder listing timed out. Try a smaller folder."))?
+        .map_err(|_| Status::deadline_exceeded(BROWSE_TIMEOUT_MESSAGE))?
         .map_err(|_| Status::unavailable("Media directory browsing is unavailable."))?
         .map_err(map_browse_error)?;
         let (children, next_after_name) = result;
@@ -216,5 +237,74 @@ mod tests {
             assert!(!is_lan_peer(Some(global.parse().unwrap())));
         }
         assert!(!is_lan_peer(None));
+    }
+
+    #[tokio::test]
+    async fn per_root_browse_semaphores_isolate_stalled_root_from_healthy_roots() {
+        let temp = tempfile::tempdir().unwrap();
+        let stalled_root = temp.path().join("stalled");
+        let healthy_root = temp.path().join("healthy");
+        let writable_root = temp.path().join("cache");
+        std::fs::create_dir_all(stalled_root.join("Blocked")).unwrap();
+        std::fs::create_dir_all(healthy_root.join("Movies")).unwrap();
+        std::fs::create_dir_all(&writable_root).unwrap();
+        let stalled_root = stalled_root.canonicalize().unwrap();
+        let healthy_root = healthy_root.canonicalize().unwrap();
+        let writable_root = writable_root.canonicalize().unwrap();
+
+        let store = MediaDirectorySettingsStore::load(
+            temp.path().join("media-dirs.json"),
+            vec![stalled_root.clone(), healthy_root.clone()],
+            Vec::new(),
+            writable_root,
+        )
+        .unwrap();
+        let control = MediaDirectoryControl::new(store);
+        let local_peer = Some("127.0.0.1:4242".parse().unwrap());
+
+        // Simulate two wedged blocking openat() calls saturating only root 0's semaphore.
+        let _held_permits = control.browsers[0]
+            .clone()
+            .acquire_many_owned(MAX_CONCURRENT_BROWSES_PER_ROOT as u32)
+            .await
+            .unwrap();
+
+        let healthy_response = control
+            .list_children(
+                local_peer,
+                ListMediaDirectoryChildrenRequest {
+                    path: healthy_root.to_string_lossy().into_owned(),
+                    after_name: String::new(),
+                    page_size: 50,
+                },
+            )
+            .await
+            .expect("healthy root must remain browsable while another root is saturated");
+        assert_eq!(
+            healthy_response
+                .directories
+                .iter()
+                .map(|dir| dir.name.as_str())
+                .collect::<Vec<_>>(),
+            ["Movies"]
+        );
+
+        let stalled_error = control
+            .list_children(
+                local_peer,
+                ListMediaDirectoryChildrenRequest {
+                    path: stalled_root.to_string_lossy().into_owned(),
+                    after_name: String::new(),
+                    page_size: 50,
+                },
+            )
+            .await
+            .expect_err("saturated root should reject once its per-root permits are held");
+        assert_eq!(tonic::Code::ResourceExhausted, stalled_error.code());
+        assert!(
+            stalled_error.message().contains("permissions"),
+            "unexpected busy error message: {}",
+            stalled_error.message()
+        );
     }
 }

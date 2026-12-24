@@ -2001,6 +2001,144 @@ final class BilibiliTaskViewModelTests: XCTestCase {
         XCTAssertTrue(cancellations.isEmpty)
     }
 
+    func testReadyPgcPlaybackResultMatchesV2EmptySelectionIDAndOutputV2Subject() async {
+        let source = "https://www.bilibili.com/bangumi/play/ss119759"
+        let candidate = makePgcEpisodeCandidate(
+            selectionID: "episode:2347035",
+            title: "PV1",
+            contentID: "2347035",
+            index: 1
+        )
+
+        // Case 1: V2 legacy result_items payload where server sets selection_id = ""
+        let legacyResultItem = BilibiliTaskResultItem(
+            id: "bilibili-playback-v2-legacy",
+            selectionID: "",
+            title: "PV1",
+            subtitle: "",
+            sourceKind: "season_episode",
+            contentID: "2347035",
+            index: 1,
+            state: "TASK_STATE_COMPLETED",
+            message: "Bilibili playback session is cached for offline playback.",
+            libraryItemID: "bilibili.hls.bilibili-playback-v2-legacy",
+            playbackSource: CachePlaybackSource(
+                itemID: "bilibili.hls.bilibili-playback-v2-legacy",
+                variantID: "dash-v64",
+                playbackProtocol: "PLAYBACK_PROTOCOL_HLS",
+                uri: "http://mac-mini.local:38686/hls/bilibili-playback-v2-legacy/master.m3u8"
+            ),
+            playbackSession: nil
+        )
+        let legacyClient = FakeBilibiliCacheControlClient(
+            resolveResponses: [.success(.fixture(source: source, sourceKind: "season", candidates: [candidate]))],
+            createResponses: [
+                .success(
+                    .playableFixture(
+                        id: "bilibili-playback-v2-legacy",
+                        source: source,
+                        state: "TASK_STATE_COMPLETED",
+                        libraryItemID: "bilibili.hls.bilibili-playback-v2-legacy",
+                        resultItems: [legacyResultItem]
+                    ))
+            ]
+        )
+        let legacyModel = BilibiliTaskViewModel(clientFactory: { _ in legacyClient })
+        let didResolveLegacy = await legacyModel.resolvePgcSeason(
+            seasonID: 119759,
+            serverAddressText: "mac-mini.local:50051"
+        )
+        XCTAssertTrue(didResolveLegacy)
+        let legacyTarget = await legacyModel.playResolvedPgcCandidate(
+            candidate,
+            serverAddressText: "mac-mini.local:50051"
+        )
+        XCTAssertEqual(legacyTarget?.candidateSourceKind, "season_episode")
+        XCTAssertEqual(legacyTarget?.candidateContentID, "2347035")
+        let legacyReady = legacyTarget.flatMap { legacyModel.readyPgcPlaybackResult(for: $0) }
+        XCTAssertEqual(legacyReady?.id, "bilibili-playback-v2-legacy")
+
+        // Case 2: V2 TaskOutputV2 paged results where presentation sets selectionID = result.id
+        let summary = CacheTaskOutputSummary(
+            revision: 1,
+            resultCount: 1,
+            terminalResultCount: 1,
+            successfulResultCount: 1,
+            failedResultCount: 0,
+            cancelledResultCount: 0,
+            availableArtifactCount: 0,
+            primaryResultID: "bilibili-playback-v2-output"
+        )
+        let pagedResult = CacheTaskResult(
+            id: "bilibili-playback-v2-output",
+            state: "TASK_STATE_COMPLETED",
+            title: "PV1",
+            subtitle: "",
+            progress: nil,
+            problem: nil,
+            libraryItemID: "bilibili.hls.bilibili-playback-v2-output",
+            playbackSource: CachePlaybackSource(
+                itemID: "bilibili.hls.bilibili-playback-v2-output",
+                variantID: "dash-v64",
+                playbackProtocol: "PLAYBACK_PROTOCOL_HLS",
+                uri: "http://mac-mini.local:38686/hls/bilibili-playback-v2-output/master.m3u8"
+            ),
+            artifacts: [],
+            createdAt: nil,
+            updatedAt: nil,
+            subject: CacheTaskResultSubject(
+                provider: "bilibili",
+                kind: "season_episode",
+                id: "2347035",
+                index: 1
+            ),
+            providerDetails: nil
+        )
+        let page = CacheTaskResultsPage(
+            results: [pagedResult],
+            pageInfo: CachePageInfo(totalSize: 1, nextPageToken: "", snapshotID: "pgc-v2-snap"),
+            outputRevision: 1
+        )
+        let outputV2Client = FakeBilibiliCacheControlClient(
+            resolveResponses: [.success(.fixture(source: source, sourceKind: "season", candidates: [candidate]))],
+            createResponses: [
+                .success(
+                    .fixture(
+                        id: "bilibili-playback-v2-output",
+                        source: source,
+                        state: "TASK_STATE_COMPLETED",
+                        libraryItemID: "bilibili.hls.bilibili-playback-v2-output",
+                        outputSummary: summary
+                    ))
+            ],
+            taskResultPagesByTaskID: ["bilibili-playback-v2-output": [page]]
+        )
+        let outputV2Model = BilibiliTaskViewModel(clientFactory: { _ in outputV2Client })
+        let didResolveV2 = await outputV2Model.resolvePgcSeason(
+            seasonID: 119759,
+            serverAddressText: "mac-mini.local:50051"
+        )
+        XCTAssertTrue(didResolveV2)
+        let outputV2Target = await outputV2Model.playResolvedPgcCandidate(
+            candidate,
+            serverAddressText: "mac-mini.local:50051"
+        )
+        await waitUntil(outputV2Model.taskResults.count == 1)
+        let outputV2Ready = outputV2Target.flatMap { outputV2Model.readyPgcPlaybackResult(for: $0) }
+        XCTAssertEqual(outputV2Ready?.id, "bilibili-playback-v2-output")
+
+        // Case 3: Mismatched episode contentID must not auto-launch
+        if let target = outputV2Target {
+            let wrongEpisodeTarget = BilibiliPgcPlaybackTarget(
+                taskID: target.taskID,
+                candidateSelectionID: "episode:9999999",
+                candidateSourceKind: "season_episode",
+                candidateContentID: "9999999"
+            )
+            XCTAssertNil(outputV2Model.readyPgcPlaybackResult(for: wrongEpisodeTarget))
+        }
+    }
+
     func testCancelledPgcSeasonDoesNotInstallLateCandidates() async {
         let source = "https://www.bilibili.com/bangumi/play/ss12345"
         let client = FakeBilibiliCacheControlClient(createResponses: [], suspendsResolveResponses: true)
