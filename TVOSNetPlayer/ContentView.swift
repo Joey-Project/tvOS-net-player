@@ -2939,12 +2939,15 @@ struct ContentView: View {
     }
 
     private func playBilibiliTaskResult(_ result: BilibiliTaskResultPresentation) async {
-        _ = await startBilibiliTaskResult(
+        let didStart = startBilibiliTaskResult(
             result,
             returningTo: .cache,
             focus: .bilibiliResultsOpen,
             manualInteractionSequence: model.manualInteractionSequence
         )
+        if didStart {
+            await refreshPlaybackProgressStatus()
+        }
     }
 
     private func startBilibiliTaskResult(
@@ -2952,7 +2955,7 @@ struct ContentView: View {
         returningTo tab: HomeTab,
         focus: FocusedControl,
         manualInteractionSequence: Int
-    ) async -> Bool {
+    ) -> Bool {
         guard model.manualInteractionSequence == manualInteractionSequence else { return false }
         guard let url = bilibiliModel.playableURL(for: result) else {
             return false
@@ -2971,7 +2974,6 @@ struct ContentView: View {
         bilibiliModel.finishPreparedPlayback(result: result, didStartPlayback: didStartPlayback)
         if didStartPlayback {
             armPlaybackPresentation(returningTo: tab, focus: focus)
-            await refreshPlaybackProgressStatus()
         }
         return didStartPlayback
     }
@@ -3014,15 +3016,18 @@ struct ContentView: View {
                     return
                 }
                 pgcPlaybackAutoLaunchID = nil
-                let didStart = await startBilibiliTaskResult(
+                let didStart = startBilibiliTaskResult(
                     result,
                     returningTo: pending.returnTab,
                     focus: pending.returnFocus,
                     manualInteractionSequence: pending.manualInteractionSequence
                 )
-                if didStart, pending.expectsEpisodePage, activeFullscreen == .pgcEpisodes {
-                    dismissFullscreen(.pgcEpisodes)
-                }
+                PgcPlaybackPresentationHandoff.completeSuccessfulStart(
+                    didStartPlayback: didStart,
+                    shouldDismissEpisodePage: pending.expectsEpisodePage && activeFullscreen == .pgcEpisodes,
+                    dismissEpisodePage: { dismissFullscreen(.pgcEpisodes) },
+                    refreshPlaybackStatus: { await refreshPlaybackProgressStatus() }
+                )
             }
             return
         }
@@ -3136,6 +3141,25 @@ struct ContentView: View {
     private func refreshPlaybackProgressStatus() async {
         await model.flushPlaybackProgressReports()
         await cacheModel.refreshHLSCacheStatus()
+    }
+}
+
+@MainActor
+enum PgcPlaybackPresentationHandoff {
+    @discardableResult
+    static func completeSuccessfulStart(
+        didStartPlayback: Bool,
+        shouldDismissEpisodePage: Bool,
+        dismissEpisodePage: @MainActor () -> Void,
+        refreshPlaybackStatus: @escaping @MainActor () async -> Void
+    ) -> Task<Void, Never>? {
+        guard didStartPlayback else { return nil }
+        if shouldDismissEpisodePage {
+            dismissEpisodePage()
+        }
+        return Task {
+            await refreshPlaybackStatus()
+        }
     }
 }
 

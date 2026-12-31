@@ -234,6 +234,69 @@ final class MediaDirectorySettingsViewModelTests: XCTestCase {
     }
 
     @MainActor
+    func testFolderAddSaveAndReloadUsesServerSnapshot() async {
+        let initial = settingsSnapshot(revision: 31, allowed: ["/srv/media"])
+        let saved = settingsSnapshot(
+            revision: 32,
+            allowed: ["/srv/media"],
+            directories: ["/srv/media/Approved"]
+        )
+        let client = MediaDirectorySettingsClient(
+            settings: [initial],
+            updateOutcome: .success(saved),
+            folderPages: [
+                "/srv/media": [
+                    "": MediaDirectoryChildrenPage(
+                        directories: [MediaDirectoryChild(name: "Approved", path: "/srv/media/Approved")],
+                        nextAfterName: nil
+                    )
+                ]
+            ]
+        )
+        let model = MediaDirectorySettingsViewModel(endpoint: endpoint, client: client)
+
+        await model.load()
+        await model.openFolder("/srv/media/Approved")
+        XCTAssertTrue(model.addBrowsedDirectory())
+        XCTAssertTrue(model.hasChanges)
+        let didSave = await model.save()
+        XCTAssertTrue(didSave)
+        XCTAssertEqual(model.snapshot?.revision, 32)
+        XCTAssertFalse(model.hasChanges)
+
+        await model.reload()
+
+        XCTAssertEqual(model.directories, ["/srv/media/Approved"])
+        XCTAssertEqual(model.snapshot?.revision, 32)
+        XCTAssertFalse(model.hasChanges)
+        let settingsCalls = await client.settingsCallCount
+        let requests = await client.updateRequests
+        XCTAssertEqual(settingsCalls, 2)
+        XCTAssertEqual(
+            requests,
+            [UpdateMediaDirectorySettingsRequest(directories: ["/srv/media/Approved"], expectedRevision: 31)]
+        )
+    }
+
+    @MainActor
+    func testFailedSaveSurfacesErrorAndKeepsDraftForRetryOrReload() async {
+        let initial = settingsSnapshot(revision: 44, allowed: ["/srv/media"])
+        let client = MediaDirectorySettingsClient(settings: [initial], updateOutcome: .busy)
+        let model = MediaDirectorySettingsViewModel(endpoint: endpoint, client: client)
+        await model.load()
+        XCTAssertTrue(model.addDirectory("/srv/media/local-draft"))
+
+        let didSave = await model.save()
+        XCTAssertFalse(didSave)
+
+        XCTAssertEqual(model.directories, ["/srv/media/local-draft"])
+        XCTAssertTrue(model.hasChanges)
+        XCTAssertFalse(model.isStale)
+        XCTAssertEqual(model.errorMessage, "The cache server is busy. Try again.")
+        XCTAssertEqual(model.snapshot?.revision, 44)
+    }
+
+    @MainActor
     func testAbortedSaveKeepsDraftStaleUntilExplicitReloadWithoutRetry() async {
         let initial = settingsSnapshot(revision: 9, allowed: ["/srv/media"])
         let latest = settingsSnapshot(

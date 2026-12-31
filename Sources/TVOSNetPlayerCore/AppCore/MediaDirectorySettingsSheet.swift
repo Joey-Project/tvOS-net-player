@@ -28,6 +28,9 @@ public struct MediaDirectorySettingsSheet: View {
                 .navigationTitle("Media Directories")
                 .toolbar { settingsToolbar }
         }
+        #if os(tvOS)
+            .onExitCommand(perform: requestDone)
+        #endif
         .task {
             await model.load()
         }
@@ -43,6 +46,13 @@ public struct MediaDirectorySettingsSheet: View {
             ),
             titleVisibility: .visible
         ) {
+            if confirmationAction == .done, model.canSave {
+                Button("Save Changes") {
+                    confirmationAction = nil
+                    saveDirectories(closeAfterSave: true)
+                }
+                .accessibilityIdentifier("media-directory-save-and-close")
+            }
             Button(confirmationButtonTitle, role: .destructive) {
                 confirmPendingAction()
             }
@@ -54,6 +64,23 @@ public struct MediaDirectorySettingsSheet: View {
 
     private var settingsList: some View {
         List {
+            #if os(tvOS)
+                Section {
+                    Button("Done", action: requestDone)
+                        .accessibilityIdentifier("media-directory-done")
+                        .disabled(model.isSaving)
+                    if let errorMessage = model.errorMessage {
+                        Text(errorMessage)
+                            .foregroundStyle(.red)
+                            .accessibilityIdentifier("media-directory-save-error")
+                    } else if let statusMessage = model.statusMessage {
+                        Text(statusMessage).foregroundStyle(.secondary)
+                    }
+                    if !isBrowsingFolders || !model.supportsFolderBrowsing {
+                        saveButton
+                    }
+                }
+            #endif
             if isBrowsingFolders && model.supportsFolderBrowsing {
                 folderBrowserSection
                 directorySection
@@ -77,17 +104,40 @@ public struct MediaDirectorySettingsSheet: View {
                     ProgressView("Loading Settings")
                 }
             }
-            if let errorMessage = model.errorMessage {
-                Section {
-                    Text(errorMessage).foregroundStyle(.red)
+            #if !os(tvOS)
+                if let errorMessage = model.errorMessage {
+                    Section {
+                        Text(errorMessage).foregroundStyle(.red)
+                    }
+                } else if let statusMessage = model.statusMessage {
+                    Section {
+                        Text(statusMessage).foregroundStyle(.secondary)
+                    }
                 }
-            } else if let statusMessage = model.statusMessage {
-                Section {
-                    Text(statusMessage).foregroundStyle(.secondary)
-                }
-            }
+            #endif
         }
     }
+
+    #if os(tvOS)
+        private var saveButton: some View {
+            Button {
+                saveDirectories()
+            } label: {
+                HStack {
+                    Spacer()
+                    if model.isSaving {
+                        ProgressView()
+                    } else {
+                        Text("Save")
+                    }
+                    Spacer()
+                }
+            }
+            .buttonStyle(.borderedProminent)
+            .accessibilityIdentifier("media-directory-save")
+            .disabled(!model.canSave)
+        }
+    #endif
 
     private var directorySection: some View {
         Section("Directories") {
@@ -131,6 +181,12 @@ public struct MediaDirectorySettingsSheet: View {
                 .disabled(!canBrowse || !model.canNavigateToParent)
                 Button("Add this Folder", action: addBrowsedDirectory)
                     .disabled(!model.canAddBrowsedDirectory)
+                    .accessibilityIdentifier("media-directory-add-folder")
+                #if os(tvOS)
+                    if isBrowsingFolders && model.hasChanges {
+                        saveButton
+                    }
+                #endif
 
                 if model.isLoadingFolderChildren {
                     ProgressView("Loading Folders")
@@ -185,14 +241,16 @@ public struct MediaDirectorySettingsSheet: View {
             Button("Reload", action: requestReload)
                 .disabled(model.isLoading || model.isSaving)
         }
-        ToolbarItem(placement: .confirmationAction) {
-            HStack {
-                Button("Save", action: saveDirectories)
-                    .disabled(!model.canSave)
-                Button("Done", action: requestDone)
-                    .disabled(model.isSaving)
+        #if !os(tvOS)
+            ToolbarItem(placement: .confirmationAction) {
+                HStack {
+                    Button("Save") { saveDirectories() }
+                        .disabled(!model.canSave)
+                    Button("Done", action: requestDone)
+                        .disabled(model.isSaving)
+                }
             }
-        }
+        #endif
     }
 
     private func addDirectory() {
@@ -204,7 +262,9 @@ public struct MediaDirectorySettingsSheet: View {
 
     private func addBrowsedDirectory() {
         if model.addBrowsedDirectory() {
-            isBrowsingFolders = false
+            #if !os(tvOS)
+                isBrowsingFolders = false
+            #endif
             selectedDirectoryIndex = nil
         }
     }
@@ -216,10 +276,13 @@ public struct MediaDirectorySettingsSheet: View {
         }
     }
 
-    private func saveDirectories() {
+    private func saveDirectories(closeAfterSave: Bool = false) {
         Task {
             let didSave: Bool = await model.save()
             if didSave {
+                if closeAfterSave {
+                    dismiss()
+                }
                 await onSaved()
             }
         }
@@ -239,7 +302,10 @@ public struct MediaDirectorySettingsSheet: View {
     }
 
     private var confirmationTitle: String {
-        confirmationAction == .reload ? "Discard changes and reload?" : "Discard unsaved changes?"
+        if confirmationAction == .reload {
+            return "Discard changes and reload?"
+        }
+        return model.canSave ? "Save changes before closing?" : "Discard unsaved changes?"
     }
 
     private var confirmationButtonTitle: String {
@@ -275,6 +341,7 @@ public struct MediaDirectorySettingsSheet: View {
     }
 
     private func requestDone() {
+        guard !model.isSaving else { return }
         if model.hasChanges {
             confirmationAction = .done
         } else {
