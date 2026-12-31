@@ -23,7 +23,7 @@ use crate::{
         CacheRoot, CacheRootKind, LibraryFilter, LibraryItem, LibrarySource, MediaVariant,
         PlaybackProtocol,
     },
-    media_directory_control::MediaDirectoryControl,
+    media_directory_control::{LocalMediaBrowseControl, MediaDirectoryControl},
 };
 
 pub const ROOT_ID: &str = "default";
@@ -188,6 +188,7 @@ pub struct LocalMediaLibrary {
     blocking_jobs: Arc<Semaphore>,
     item_mutation_locks: Arc<StdMutex<HashMap<String, Weak<RwLock<()>>>>>,
     publication_gate: Arc<LibraryPublicationGate>,
+    local_media_browse_control: LocalMediaBrowseControl,
     media_directory_control: Option<MediaDirectoryControl>,
 }
 
@@ -211,6 +212,7 @@ impl LocalMediaLibrary {
             blocking_jobs: Arc::new(Semaphore::new(MAX_BLOCKING_LIBRARY_JOBS)),
             item_mutation_locks: Arc::new(StdMutex::new(HashMap::new())),
             publication_gate,
+            local_media_browse_control: LocalMediaBrowseControl::default(),
             media_directory_control: None,
         }
     }
@@ -225,6 +227,10 @@ impl LocalMediaLibrary {
 
     pub(crate) fn media_directory_control(&self) -> Option<&MediaDirectoryControl> {
         self.media_directory_control.as_ref()
+    }
+
+    pub(crate) fn local_media_browse_control(&self) -> &LocalMediaBrowseControl {
+        &self.local_media_browse_control
     }
 
     pub fn root_path(&self) -> PathBuf {
@@ -252,6 +258,34 @@ impl LocalMediaLibrary {
         let id = id.to_owned();
         self.run_blocking(move |library, _| library.get_item_blocking(&id))
             .await
+    }
+
+    pub(crate) async fn read_only_items_for_paths(
+        &self,
+        root_id: &str,
+        relative_paths: Vec<String>,
+    ) -> Vec<Option<LibraryItem>> {
+        let root_id = root_id.to_owned();
+        self.run_blocking(move |library, _| {
+            if !library
+                .read_only_media_roots()
+                .iter()
+                .any(|root| root.id == root_id)
+            {
+                return vec![None; relative_paths.len()];
+            }
+            relative_paths
+                .iter()
+                .map(|relative_path| {
+                    if !is_safe_relative_media_path(relative_path) {
+                        return None;
+                    }
+                    let item_id = create_item_id_for_root(&root_id, relative_path);
+                    library.get_item_blocking(&item_id)
+                })
+                .collect()
+        })
+        .await
     }
 
     pub async fn item_id_for_media_path(&self, path: impl Into<PathBuf>) -> Option<String> {
@@ -307,6 +341,21 @@ impl LocalMediaLibrary {
         let mut root_ids = vec![ROOT_ID.to_owned()];
         root_ids.extend(self.read_only_media_roots().into_iter().map(|root| root.id));
         root_ids
+    }
+
+    pub(crate) fn read_only_media_root_path(&self, root_id: &str) -> Option<PathBuf> {
+        self.read_only_media_roots()
+            .into_iter()
+            .find(|root| root.id == root_id)
+            .map(|root| root.path)
+    }
+
+    pub(crate) fn allowed_import_extensions(&self) -> HashSet<String> {
+        supported_import_extensions()
+            .iter()
+            .map(|(extension, _)| (*extension).to_owned())
+            .filter(|extension| self.import_extension_allowed(extension))
+            .collect()
     }
 
     pub(crate) fn is_read_only_item_id(&self, item_id: &str) -> bool {
@@ -560,6 +609,7 @@ impl LocalMediaLibrary {
             writable,
             free_bytes: 0,
             total_bytes: 0,
+            local_media_label: String::new(),
         };
 
         if writable && let Some((free_bytes, total_bytes)) = filesystem_capacity(&root_path) {
@@ -576,14 +626,20 @@ impl LocalMediaLibrary {
             self.read_only_media_roots()
                 .into_iter()
                 .enumerate()
-                .map(|(index, root)| CacheRoot {
-                    id: root.id,
-                    label: format!("Read-only Media {}", index + 1),
-                    kind: CacheRootKind::LocalDirectory.into(),
-                    path: String::new(),
-                    writable: false,
-                    free_bytes: 0,
-                    total_bytes: 0,
+                .map(|(index, root)| {
+                    let label = format!("Read-only Media {}", index + 1);
+                    let local_media_label =
+                        safe_local_media_basename(&root.path).unwrap_or_else(|| label.clone());
+                    CacheRoot {
+                        id: root.id,
+                        label,
+                        kind: CacheRootKind::LocalDirectory.into(),
+                        path: String::new(),
+                        writable: false,
+                        free_bytes: 0,
+                        total_bytes: 0,
+                        local_media_label,
+                    }
                 }),
         );
         roots
@@ -1038,11 +1094,13 @@ impl LocalMediaLibrary {
 
         let default_root = self.root_path();
         let mut roots = vec![(ROOT_ID.to_owned(), default_root, false)];
-        roots.extend(
-            self.read_only_media_roots()
-                .into_iter()
-                .map(|root| (root.id, root.path, true)),
-        );
+        if !filter.is_some_and(|filter| filter.exclude_read_only) {
+            roots.extend(
+                self.read_only_media_roots()
+                    .into_iter()
+                    .map(|root| (root.id, root.path, true)),
+            );
+        }
         let read_only_publication_gate = LibraryPublicationGateState::Known {
             blocked_paths: HashSet::new(),
         };
@@ -1440,6 +1498,16 @@ fn create_item_id_for_root(root_id: &str, relative_path: &str) -> String {
     )
 }
 
+fn is_safe_relative_media_path(relative_path: &str) -> bool {
+    !relative_path.is_empty()
+        && relative_path.len() <= 4096
+        && !relative_path.starts_with('/')
+        && !relative_path.contains('\0')
+        && relative_path.split('/').all(|component| {
+            !component.is_empty() && component.len() <= 255 && component != "." && component != ".."
+        })
+}
+
 pub fn decode_item_id(item_id: &str) -> Option<PathBuf> {
     decode_item_id_for_root(item_id, ROOT_ID)
 }
@@ -1487,6 +1555,21 @@ fn read_only_media_root_id(path: &Path) -> String {
     hasher.update(b"tvos-net-player.read-only-media-root.v1\0");
     hasher.update(path.to_string_lossy().as_bytes());
     format!("{READ_ONLY_ROOT_ID_PREFIX}{:x}", hasher.finalize())
+}
+
+fn safe_local_media_basename(path: &Path) -> Option<String> {
+    let name = path.file_name()?.to_str()?;
+    if name.is_empty()
+        || name.trim().is_empty()
+        || name.len() > 255
+        || matches!(name, "." | "..")
+        || name
+            .chars()
+            .any(|character| character.is_control() || matches!(character, '/' | '\\'))
+    {
+        return None;
+    }
+    Some(name.to_owned())
 }
 
 fn normalized_publication_gate_path(path: &Path) -> io::Result<PathBuf> {
@@ -2758,6 +2841,35 @@ mod tests {
             decode_item_id_for_root(&item_id, &root_id)
         );
         assert!(decode_item_id(&item_id).is_none());
+    }
+
+    #[test]
+    fn cache_root_local_media_labels_use_safe_basenames_or_generic_fallbacks() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let cache_root = base.join("cache");
+        let safe_root = base.join("Movies");
+        let invalid_root = base.join("unsafe\nname");
+        fs::create_dir_all(&cache_root).unwrap();
+        fs::create_dir_all(&safe_root).unwrap();
+        fs::create_dir_all(&invalid_root).unwrap();
+        let library = LocalMediaLibrary::new(Arc::new(CacheServerOptions {
+            root_path: cache_root,
+            read_only_media_dirs: vec![safe_root.clone(), invalid_root.clone()],
+            ..CacheServerOptions::default()
+        }));
+
+        let roots = library.cache_roots_blocking();
+        let primary = roots.iter().find(|root| root.id == ROOT_ID).unwrap();
+        assert!(primary.local_media_label.is_empty());
+        let safe_id = read_only_media_root_id(&normalized_configured_path(&safe_root));
+        let safe = roots.iter().find(|root| root.id == safe_id).unwrap();
+        assert_eq!("Movies", safe.local_media_label);
+        assert!(safe.path.is_empty());
+        let invalid_id = read_only_media_root_id(&normalized_configured_path(&invalid_root));
+        let invalid = roots.iter().find(|root| root.id == invalid_id).unwrap();
+        assert_eq!(invalid.label, invalid.local_media_label);
+        assert!(invalid.path.is_empty());
     }
 
     #[test]

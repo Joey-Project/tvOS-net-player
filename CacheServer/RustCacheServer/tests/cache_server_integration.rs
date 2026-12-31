@@ -18,8 +18,9 @@ use tvos_net_player_cache_server::{
         CancelTaskRequest, CheckHealthRequest, CreateBilibiliTaskRequest, DeleteLibraryItemRequest,
         GetHlsCacheStatusRequest, GetLibraryItemRequest, GetMediaDirectorySettingsRequest,
         GetPlaybackSourceRequest, GetServerInfoRequest, GetTaskRequest, LibraryFilter,
-        LibrarySource, ListCacheRootsRequest, ListLibraryItemsRequest, RescanLibraryRequest,
-        ServerCapability, TaskState, UpdateMediaDirectorySettingsRequest, WatchTasksRequest,
+        LibrarySource, ListCacheRootsRequest, ListLibraryItemsRequest,
+        ListLocalMediaEntriesRequest, RescanLibraryRequest, ServerCapability, TaskState,
+        UpdateMediaDirectorySettingsRequest, WatchTasksRequest,
         cache_service_client::CacheServiceClient, library_service_client::LibraryServiceClient,
         server_service_client::ServerServiceClient, task_service_client::TaskServiceClient,
     },
@@ -205,7 +206,7 @@ async fn discovers_multiple_read_only_media_roots_without_granting_mutation() {
     .await;
     let channel = server.channel().await;
     let mut library_client = LibraryServiceClient::new(channel.clone());
-    let mut cache_client = CacheServiceClient::new(channel);
+    let mut cache_client = CacheServiceClient::new(channel.clone());
 
     let disabled_update = cache_client
         .update_media_directory_settings(UpdateMediaDirectorySettingsRequest {
@@ -229,6 +230,65 @@ async fn discovers_multiple_read_only_media_roots_without_granting_mutation() {
             .any(|root| root.id == "default" && root.writable)
     );
     assert_eq!(3, roots.iter().filter(|root| !root.writable).count());
+    let primary_root = roots
+        .iter()
+        .find(|root| root.id == "default")
+        .expect("primary cache root should be listed");
+    assert!(primary_root.local_media_label.is_empty());
+    let first_import = roots
+        .iter()
+        .find(|root| root.local_media_label == "First")
+        .expect("static read-only roots should expose a safe basename");
+    assert_eq!("Read-only Media 1", first_import.label);
+    assert!(
+        first_import.path.is_empty(),
+        "imported root paths stay redacted"
+    );
+
+    #[cfg(unix)]
+    {
+        let mut server_client = ServerServiceClient::new(channel.clone());
+        let info = server_client
+            .get_server_info(GetServerInfoRequest {})
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(
+            info.capabilities
+                .contains(&(ServerCapability::LocalMediaBrowsing as i32))
+        );
+
+        let directories = library_client
+            .list_local_media_entries(ListLocalMediaEntriesRequest {
+                root_id: first_import.id.clone(),
+                relative_directory: String::new(),
+                after_name: String::new(),
+                page_size: 20,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!("Movies", directories.entries[0].name);
+        assert!(directories.entries[0].item.is_none());
+        let media = library_client
+            .list_local_media_entries(ListLocalMediaEntriesRequest {
+                root_id: first_import.id.clone(),
+                relative_directory: "Movies".to_owned(),
+                after_name: String::new(),
+                page_size: 20,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(1, media.entries.len());
+        assert_eq!("Shared Clip.mp4", media.entries[0].name);
+        assert!(
+            media.entries[0]
+                .item
+                .as_ref()
+                .is_some_and(|item| item.read_only)
+        );
+    }
     let mut scoped_item_counts = Vec::new();
     for root in roots.iter().filter(|root| !root.writable) {
         let rescan = library_client
@@ -317,6 +377,22 @@ async fn discovers_multiple_read_only_media_roots_without_granting_mutation() {
         .into_inner();
     assert_eq!(2, filtered.items.len());
 
+    let writable_only = library_client
+        .list_library_items(ListLibraryItemsRequest {
+            page_size: 1,
+            filter: Some(LibraryFilter {
+                exclude_read_only: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(1, writable_only.items.len());
+    assert_eq!("Sample Clip", writable_only.items[0].title);
+    assert!(writable_only.next_page_token.is_empty());
+
     for item in items.iter().filter(|item| item.read_only) {
         let error = cache_client
             .delete_library_item(DeleteLibraryItemRequest {
@@ -365,6 +441,181 @@ async fn discovers_multiple_read_only_media_roots_without_granting_mutation() {
         assert_eq!(StatusCode::PARTIAL_CONTENT, response.status());
         assert_eq!(b"read", response.bytes().await.unwrap().as_ref());
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn browses_read_only_local_media_and_uses_normal_playback_mapping() {
+    let fixture = tempfile::tempdir().unwrap();
+    let allowed_base = fixture.path().join("allowed");
+    let root = allowed_base.join("Imported");
+    let outside = fixture.path().join("outside");
+    std::fs::create_dir_all(root.join("01 Nested/Deep")).unwrap();
+    std::fs::create_dir(root.join("00 Empty")).unwrap();
+    std::fs::create_dir(&outside).unwrap();
+    std::fs::write(root.join("02 Clip.mp4"), b"imported-media-bytes").unwrap();
+    std::fs::write(root.join("03 Notes.txt"), b"not media").unwrap();
+    std::fs::write(root.join("04 Track.mp3"), b"audio-media-bytes").unwrap();
+    std::fs::write(outside.join("outside.mp4"), b"outside").unwrap();
+    create_symlink(&outside, &root.join("05 Linked Directory"));
+    create_symlink(&outside.join("outside.mp4"), &root.join("06 Linked.mp4"));
+    let allowed_base = allowed_base.canonicalize().unwrap();
+    let root = root.canonicalize().unwrap();
+    let server =
+        TestServer::start_with_all_options("127.0.0.1", vec![root.clone()], vec![allowed_base])
+            .await;
+    let channel = server.channel().await;
+    let mut server_client = ServerServiceClient::new(channel.clone());
+    let info = server_client
+        .get_server_info(GetServerInfoRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(
+        info.capabilities
+            .contains(&(ServerCapability::LocalMediaBrowsing as i32))
+    );
+
+    let mut cache_client = CacheServiceClient::new(channel.clone());
+    let roots = cache_client
+        .list_cache_roots(ListCacheRootsRequest {})
+        .await
+        .unwrap()
+        .into_inner()
+        .roots;
+    let imported_root = roots
+        .iter()
+        .find(|root| !root.writable)
+        .expect("configured imported root should be listed");
+    assert_eq!("Imported", imported_root.local_media_label);
+    assert_eq!("Read-only Media 1", imported_root.label);
+    assert!(imported_root.path.is_empty());
+    let root_id = imported_root.id.clone();
+
+    let mut library_client = LibraryServiceClient::new(channel);
+    let first = library_client
+        .list_local_media_entries(ListLocalMediaEntriesRequest {
+            root_id: root_id.clone(),
+            relative_directory: String::new(),
+            after_name: String::new(),
+            page_size: 2,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        vec!["00 Empty", "01 Nested"],
+        first
+            .entries
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect::<Vec<_>>()
+    );
+    assert!(first.entries.iter().all(|entry| entry.item.is_none()));
+    assert_eq!("01 Nested", first.next_after_name);
+
+    let second = library_client
+        .list_local_media_entries(ListLocalMediaEntriesRequest {
+            root_id: root_id.clone(),
+            relative_directory: String::new(),
+            after_name: first.next_after_name,
+            page_size: 2,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        vec!["02 Clip.mp4", "04 Track.mp3"],
+        second
+            .entries
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect::<Vec<_>>()
+    );
+    assert!(second.next_after_name.is_empty());
+    assert!(second.entries.iter().all(|entry| {
+        entry.item.as_ref().is_some_and(|item| item.read_only)
+            && !entry.relative_path.starts_with('/')
+    }));
+    let clip = second
+        .entries
+        .iter()
+        .find(|entry| entry.name == "02 Clip.mp4")
+        .and_then(|entry| entry.item.as_ref())
+        .expect("approved media entry should include a playable library item");
+    assert!(clip.id.starts_with(&format!("local.{root_id}.")));
+
+    let nested = library_client
+        .list_local_media_entries(ListLocalMediaEntriesRequest {
+            root_id: root_id.clone(),
+            relative_directory: "01 Nested".to_owned(),
+            after_name: String::new(),
+            page_size: 20,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!("Deep", nested.entries[0].name);
+    let empty = library_client
+        .list_local_media_entries(ListLocalMediaEntriesRequest {
+            root_id: root_id.clone(),
+            relative_directory: "01 Nested/Deep".to_owned(),
+            after_name: String::new(),
+            page_size: 20,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(empty.entries.is_empty());
+
+    for invalid_root in ["default", "unknown-root"] {
+        let error = library_client
+            .list_local_media_entries(ListLocalMediaEntriesRequest {
+                root_id: invalid_root.to_owned(),
+                relative_directory: String::new(),
+                after_name: String::new(),
+                page_size: 20,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(Code::InvalidArgument, error.code());
+    }
+    let traversal_error = library_client
+        .list_local_media_entries(ListLocalMediaEntriesRequest {
+            root_id: root_id.clone(),
+            relative_directory: "../outside".to_owned(),
+            after_name: String::new(),
+            page_size: 20,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(Code::InvalidArgument, traversal_error.code());
+    assert!(
+        library_client
+            .list_local_media_entries(ListLocalMediaEntriesRequest {
+                root_id: root_id.clone(),
+                relative_directory: "05 Linked Directory".to_owned(),
+                after_name: String::new(),
+                page_size: 20,
+            })
+            .await
+            .is_err()
+    );
+
+    let playback = library_client
+        .get_playback_source(GetPlaybackSourceRequest {
+            item_id: clip.id.clone(),
+            variant_id: "original".to_owned(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let response = reqwest::get(playback.uri).await.unwrap();
+    assert_eq!(reqwest::StatusCode::OK, response.status());
+    assert_eq!(
+        b"imported-media-bytes",
+        response.bytes().await.unwrap().as_ref()
+    );
 }
 
 #[tokio::test]

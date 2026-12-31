@@ -1,21 +1,26 @@
 use std::{
+    collections::{HashMap, HashSet},
     io,
     net::{IpAddr, SocketAddr},
     path::PathBuf,
-    sync::Arc,
+    sync::{Arc, Mutex as StdMutex, Weak},
     time::Duration,
 };
 
 use prost::Message;
-use tokio::{sync::Semaphore, time::timeout};
+use tokio::{
+    sync::{OwnedSemaphorePermit, Semaphore},
+    time::timeout,
+};
 use tonic::Status;
 
 use crate::{
     generated::tvos_net_player::v1::{
-        ListMediaDirectoryChildrenRequest, ListMediaDirectoryChildrenResponse, MediaDirectoryChild,
-        MediaDirectorySettingsSnapshot, UpdateMediaDirectorySettingsRequest,
+        ListLocalMediaEntriesRequest, ListMediaDirectoryChildrenRequest,
+        ListMediaDirectoryChildrenResponse, MediaDirectoryChild, MediaDirectorySettingsSnapshot,
+        UpdateMediaDirectorySettingsRequest,
     },
-    media_directory_browser,
+    media_directory_browser::{self, LocalMediaEntryCandidate},
     media_directory_settings::{MediaDirectorySettingsError, MediaDirectorySettingsStore},
 };
 
@@ -24,6 +29,14 @@ const ADMISSION_TIMEOUT: Duration = Duration::from_secs(1);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const BROWSE_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_CONCURRENT_BROWSES_PER_ROOT: usize = 2;
+const MAX_CONCURRENT_LOCAL_MEDIA_BROWSES: usize = 8;
+
+pub(crate) struct LocalMediaBrowsePage {
+    pub(crate) entries: Vec<LocalMediaEntryCandidate>,
+    pub(crate) next_after_name: Option<String>,
+    pub(crate) _root_permit: OwnedSemaphorePermit,
+    pub(crate) _global_permit: OwnedSemaphorePermit,
+}
 
 #[cfg(target_os = "macos")]
 const BROWSE_TIMEOUT_MESSAGE: &str = "Folder listing timed out. Check macOS folder permissions (Full Disk Access) or try a smaller folder.";
@@ -33,6 +46,96 @@ const BROWSE_TIMEOUT_MESSAGE: &str =
     "Folder listing timed out. Check folder permissions or try a smaller folder.";
 
 const BROWSE_BUSY_MESSAGE: &str = "This media location is busy or waiting on folder access permissions. Try again or check server permissions.";
+
+#[derive(Clone)]
+pub(crate) struct LocalMediaBrowseControl {
+    global: Arc<Semaphore>,
+    browsers: Arc<StdMutex<HashMap<String, Weak<Semaphore>>>>,
+}
+
+impl Default for LocalMediaBrowseControl {
+    fn default() -> Self {
+        Self {
+            global: Arc::new(Semaphore::new(MAX_CONCURRENT_LOCAL_MEDIA_BROWSES)),
+            browsers: Arc::new(StdMutex::new(HashMap::new())),
+        }
+    }
+}
+
+impl LocalMediaBrowseControl {
+    pub(crate) async fn list_local_media_entries(
+        &self,
+        remote: Option<SocketAddr>,
+        root_id: String,
+        root_path: PathBuf,
+        request: ListLocalMediaEntriesRequest,
+        allowed_file_extensions: HashSet<String>,
+    ) -> Result<LocalMediaBrowsePage, Status> {
+        require_lan_peer(remote)?;
+        if request.encoded_len() > MAX_REQUEST_BYTES {
+            return Err(Status::invalid_argument(
+                "Local media browse request exceeds the size limit.",
+            ));
+        }
+        if request.root_id != root_id {
+            return Err(Status::invalid_argument("Unknown local media root ID."));
+        }
+        media_directory_browser::validate_local_media_request(
+            &request.relative_directory,
+            &request.after_name,
+        )
+        .map_err(map_browse_error)?;
+        let global_permit = timeout(ADMISSION_TIMEOUT, Arc::clone(&self.global).acquire_owned())
+            .await
+            .map_err(|_| Status::resource_exhausted(BROWSE_BUSY_MESSAGE))?
+            .map_err(|_| Status::unavailable("Local media browsing is unavailable."))?;
+        let browser = self.browser_for_root(&root_id)?;
+        let root_permit = timeout(ADMISSION_TIMEOUT, browser.acquire_owned())
+            .await
+            .map_err(|_| Status::resource_exhausted(BROWSE_BUSY_MESSAGE))?
+            .map_err(|_| Status::unavailable("Local media browsing is unavailable."))?;
+        let relative_directory = request.relative_directory;
+        let after_name = request.after_name;
+        let page_size = request.page_size;
+        let (result, root_permit, global_permit) = timeout(
+            BROWSE_TIMEOUT,
+            tokio::task::spawn_blocking(move || {
+                let result = media_directory_browser::list_immediate_local_media_entries(
+                    &root_path,
+                    &relative_directory,
+                    &after_name,
+                    page_size,
+                    &allowed_file_extensions,
+                );
+                (result, root_permit, global_permit)
+            }),
+        )
+        .await
+        .map_err(|_| Status::deadline_exceeded(BROWSE_TIMEOUT_MESSAGE))?
+        .map_err(|_| Status::unavailable("Local media browsing is unavailable."))?;
+        let (entries, next_after_name) = result.map_err(map_browse_error)?;
+        Ok(LocalMediaBrowsePage {
+            entries,
+            next_after_name,
+            _root_permit: root_permit,
+            _global_permit: global_permit,
+        })
+    }
+
+    fn browser_for_root(&self, root_id: &str) -> Result<Arc<Semaphore>, Status> {
+        let mut browsers = self
+            .browsers
+            .lock()
+            .map_err(|_| Status::unavailable("Local media browsing is unavailable."))?;
+        browsers.retain(|_, browser| browser.strong_count() > 0);
+        if let Some(browser) = browsers.get(root_id).and_then(Weak::upgrade) {
+            return Ok(browser);
+        }
+        let browser = Arc::new(Semaphore::new(MAX_CONCURRENT_BROWSES_PER_ROOT));
+        browsers.insert(root_id.to_owned(), Arc::downgrade(&browser));
+        Ok(browser)
+    }
+}
 
 #[derive(Clone)]
 pub(crate) struct MediaDirectoryControl {

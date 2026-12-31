@@ -175,6 +175,41 @@ public final class GRPCCacheControlClient: CacheControlClient {
         }
     }
 
+    public func listLocalMediaEntries(
+        rootID: String,
+        relativeDirectory: String,
+        afterName: String? = nil,
+        pageSize: Int = 50
+    ) async throws -> LocalMediaEntriesPage {
+        do {
+            return try await withGRPCClient(
+                transport: .http2NIOTS(
+                    target: endpoint.grpcTarget,
+                    transportSecurity: endpoint.grpcTransportSecurity
+                )
+            ) { client in
+                let service = TvosNetPlayer_V1_LibraryService.Client(wrapping: client)
+                var request = TvosNetPlayer_V1_ListLocalMediaEntriesRequest()
+                request.rootID = rootID
+                request.relativeDirectory = relativeDirectory
+                request.afterName = afterName ?? ""
+                request.pageSize = UInt32(max(1, min(200, pageSize)))
+                let response = try await service.listLocalMediaEntries(request, options: callOptions)
+                return LocalMediaEntriesPage(response)
+            }
+        } catch let error as RPCError where error.code == .unimplemented {
+            throw CacheControlClientUnsupportedOperation.localMediaBrowsing
+        } catch let error as RPCError where error.code == .resourceExhausted {
+            throw CacheControlClientBusy(message: error.message)
+        } catch let error as RPCError {
+            let trimmed = error.message.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                throw CacheControlClientServerError(message: trimmed)
+            }
+            throw error
+        }
+    }
+
     public func checkHealth() async throws -> CacheHealthStatus {
         do {
             return try await withGRPCClient(
@@ -727,6 +762,20 @@ public final class GRPCCacheControlClient: CacheControlClient {
         pageSize: Int = 50,
         searchText: String? = nil
     ) async throws -> CacheLibraryItemsPage {
+        try await listLibraryItemsPage(
+            pageToken: pageToken,
+            pageSize: pageSize,
+            searchText: searchText,
+            excludeReadOnly: false
+        )
+    }
+
+    public func listLibraryItemsPage(
+        pageToken: String,
+        pageSize: Int,
+        searchText: String?,
+        excludeReadOnly: Bool
+    ) async throws -> CacheLibraryItemsPage {
         try await withGRPCClient(
             transport: .http2NIOTS(
                 target: endpoint.grpcTarget,
@@ -737,7 +786,8 @@ public final class GRPCCacheControlClient: CacheControlClient {
             let request = Self.listLibraryItemsRequest(
                 pageToken: pageToken,
                 pageSize: pageSize,
-                searchText: searchText
+                searchText: searchText,
+                excludeReadOnly: excludeReadOnly
             )
             let response = try await service.listLibraryItems(request, options: callOptions)
             return CacheLibraryItemsPage(response)
@@ -1410,10 +1460,11 @@ public final class GRPCCacheControlClient: CacheControlClient {
         return page
     }
 
-    private static func listLibraryItemsRequest(
+    static func listLibraryItemsRequest(
         pageToken: String,
         pageSize: Int,
-        searchText: String?
+        searchText: String?,
+        excludeReadOnly: Bool = false
     ) -> TvosNetPlayer_V1_ListLibraryItemsRequest {
         var request = TvosNetPlayer_V1_ListLibraryItemsRequest()
         request.pageSize = Int32(clamping: max(1, min(pageSize, 200)))
@@ -1422,6 +1473,9 @@ public final class GRPCCacheControlClient: CacheControlClient {
         let trimmedSearchText = searchText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if !trimmedSearchText.isEmpty {
             request.filter.searchText = trimmedSearchText
+        }
+        if excludeReadOnly {
+            request.filter.excludeReadOnly = true
         }
 
         return request
@@ -1810,7 +1864,7 @@ extension BilibiliCredentialReadiness {
 }
 
 extension CacheRoot {
-    fileprivate init(_ proto: TvosNetPlayer_V1_CacheRoot) {
+    init(_ proto: TvosNetPlayer_V1_CacheRoot) {
         self.init(
             id: proto.id,
             label: proto.label,
@@ -1818,7 +1872,8 @@ extension CacheRoot {
             path: proto.path,
             writable: proto.writable,
             freeBytes: proto.freeBytes,
-            totalBytes: proto.totalBytes
+            totalBytes: proto.totalBytes,
+            localMediaLabel: proto.localMediaLabel.isEmpty ? nil : proto.localMediaLabel
         )
     }
 }
@@ -1926,6 +1981,25 @@ extension CacheLibraryItem {
             posterURI: proto.posterUri,
             variants: proto.variants.map(CacheMediaVariant.init),
             readOnly: proto.readOnly
+        )
+    }
+}
+
+extension LocalMediaEntry {
+    init(_ proto: TvosNetPlayer_V1_LocalMediaEntry) {
+        self.init(
+            name: proto.name,
+            relativePath: proto.relativePath,
+            item: proto.hasItem ? CacheLibraryItem(proto.item) : nil
+        )
+    }
+}
+
+extension LocalMediaEntriesPage {
+    init(_ proto: TvosNetPlayer_V1_ListLocalMediaEntriesResponse) {
+        self.init(
+            entries: proto.entries.map(LocalMediaEntry.init),
+            nextAfterName: proto.nextAfterName
         )
     }
 }

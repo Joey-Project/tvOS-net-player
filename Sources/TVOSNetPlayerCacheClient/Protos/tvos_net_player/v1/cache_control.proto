@@ -23,6 +23,7 @@ service ServerService {
 
 service LibraryService {
   rpc ListLibraryItems(ListLibraryItemsRequest) returns (ListLibraryItemsResponse);
+  rpc ListLocalMediaEntries(ListLocalMediaEntriesRequest) returns (ListLocalMediaEntriesResponse);
   rpc GetLibraryItem(GetLibraryItemRequest) returns (LibraryItem);
   rpc GetPlaybackSource(GetPlaybackSourceRequest) returns (PlaybackSource);
   rpc RescanLibrary(RescanLibraryRequest) returns (RescanLibraryResponse);
@@ -112,6 +113,7 @@ enum ServerCapability {
   SERVER_CAPABILITY_MEDIA_DIRECTORY_FOLDER_BROWSING = 25;
   SERVER_CAPABILITY_BILIBILI_PGC_CATALOG = 26;
   SERVER_CAPABILITY_BILIBILI_PGC_SEARCH = 27;
+  SERVER_CAPABILITY_LOCAL_MEDIA_BROWSING = 28;
 }
 
 message GetBilibiliAnimeTimetableRequest {}
@@ -432,6 +434,7 @@ message ListLibraryItemsRequest {
 message LibraryFilter {
   repeated LibrarySource sources = 1;
   string search_text = 2;
+  bool exclude_read_only = 3;
 }
 
 message ListLibraryItemsResponse {
@@ -441,6 +444,28 @@ message ListLibraryItemsResponse {
 
 message GetLibraryItemRequest {
   string id = 1;
+}
+
+message ListLocalMediaEntriesRequest {
+  // Read-only root ID returned by ListCacheRoots. This is never a writable root.
+  string root_id = 1;
+  // Empty selects the root. Otherwise this is a validated slash-separated path relative to it.
+  string relative_directory = 2;
+  // Continue after this raw entry name in the server's deterministic order.
+  string after_name = 3;
+  uint32 page_size = 4;
+}
+
+message ListLocalMediaEntriesResponse {
+  repeated LocalMediaEntry entries = 1;
+  string next_after_name = 2;
+}
+
+message LocalMediaEntry {
+  string name = 1;
+  string relative_path = 2;
+  // Present only for an approved playable regular file. Directories have no item.
+  LibraryItem item = 3;
 }
 
 message LibraryItem {
@@ -1338,6 +1363,8 @@ message CacheRoot {
   bool writable = 5;
   int64 free_bytes = 6;
   int64 total_bytes = 7;
+  // Only installed read-only browse roots; a display-safe basename, never the path.
+  string local_media_label = 8;
 }
 
 enum CacheRootKind {

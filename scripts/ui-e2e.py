@@ -83,9 +83,12 @@ EXPECTED_UI_CASES = (
     "testSilentTaskWatchReconcilesWithoutInterruptingPlayback",
     "testRelaunchRestoresTaskAndExplicitPlaybackPosition",
 )
+TVOS_LOCAL_MEDIA_CASE = "testLocalMediaBrowsesNestedFixtureAndKeepsCacheSeparate"
+LOCAL_MEDIA_PICKER_FIRST_FOLDER = "Local Media Picker"
+LOCAL_MEDIA_PICKER_NESTED_FOLDER = "Nested Picker Folder"
 EXPECTED_CASES_BY_PLATFORM = {
     "macos": EXPECTED_UI_CASES + ("testConnectBrowseAndControlRealPlayback",),
-    "tvos": EXPECTED_UI_CASES + ("testRemoteConnectPageSelectAndPlayRealFixture",),
+    "tvos": EXPECTED_UI_CASES + ("testRemoteConnectPageSelectAndPlayRealFixture", TVOS_LOCAL_MEDIA_CASE),
 }
 EXPECTED_TASK_IDS = {
     "automatic": "ui-e2e-automatic",
@@ -1646,6 +1649,29 @@ def create_fixture_media(work_dir: Path, logs_dir: Path) -> Path:
     return cache_dir
 
 
+def create_local_media_fixture(work_dir: Path, cache_dir: Path) -> tuple[Path, Path]:
+    fixture = cache_dir / "Fixture 055.mp4"
+    if not fixture.is_file() or fixture.stat().st_size == 0:
+        raise UIE2EError("The silent Fixture 055.mp4 is missing for the tvOS Local Media fixture.")
+
+    read_only_media_dir = work_dir / "ReadOnlyMedia"
+    imported_folder = read_only_media_dir / "Nested"
+    imported_folder.mkdir(parents=True, mode=0o700)
+    imported_fixture = imported_folder / "Fixture 055.mp4"
+    try:
+        shutil.copyfile(fixture, imported_fixture)
+        imported_fixture.chmod(0o444)
+    except OSError as error:
+        raise UIE2EError("Could not create the read-only tvOS Local Media fixture.") from error
+
+    lan_media_browse_root = work_dir / "LanMediaBrowseRoot"
+    (lan_media_browse_root / LOCAL_MEDIA_PICKER_FIRST_FOLDER / LOCAL_MEDIA_PICKER_NESTED_FOLDER).mkdir(
+        parents=True,
+        mode=0o700,
+    )
+    return read_only_media_dir.resolve(), lan_media_browse_root.resolve()
+
+
 def build_server_argv(
     binary: Path,
     *,
@@ -1653,10 +1679,14 @@ def build_server_argv(
     state_dir: Path,
     grpc_port: int,
     media_port: int,
+    read_only_media_dir: Path | None = None,
+    lan_media_browse_root: Path | None = None,
 ) -> list[str]:
     if grpc_port == media_port:
         raise UIE2EError("gRPC and media ports must be distinct.")
-    return [
+    if (read_only_media_dir is None) != (lan_media_browse_root is None):
+        raise UIE2EError("The tvOS Local Media fixture requires both a read-only directory and picker root.")
+    argv = [
         str(binary),
         "--Cache:ServerName",
         "UI E2E Cache",
@@ -1675,6 +1705,16 @@ def build_server_argv(
         "--Cache:BilibiliWorkerEnabled",
         "false",
     ]
+    if read_only_media_dir is not None and lan_media_browse_root is not None:
+        argv.extend(
+            [
+                "--Cache:ReadOnlyMediaDir",
+                str(read_only_media_dir),
+                "--Cache:LanMediaBrowseRoot",
+                str(lan_media_browse_root),
+            ]
+        )
+    return argv
 
 
 def wait_for_server(
@@ -2776,6 +2816,13 @@ def _run_ui_e2e(
                 server_binary = resolve_server_binary()
                 log(f"using existing cache server binary: {server_binary.name}")
             cache_dir = create_fixture_media(work_dir, logs_dir)
+            read_only_media_dir = None
+            lan_media_browse_root = None
+            if platform == "tvos":
+                read_only_media_dir, lan_media_browse_root = create_local_media_fixture(
+                    work_dir, cache_dir
+                )
+                log("created one read-only Local Media file and an isolated nested picker tree.")
             state_dir = work_dir / "server-state"
             state_dir.mkdir(mode=0o700)
             grpc_port, media_port = allocate_loopback_ports()
@@ -2788,6 +2835,8 @@ def _run_ui_e2e(
                     state_dir=state_dir,
                     grpc_port=grpc_port,
                     media_port=media_port,
+                    read_only_media_dir=read_only_media_dir,
+                    lan_media_browse_root=lan_media_browse_root,
                 ),
                 log_path=logs_dir / "server.log",
                 max_output_bytes=MAX_SERVER_LOG_BYTES,

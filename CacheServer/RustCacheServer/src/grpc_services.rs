@@ -75,9 +75,10 @@ use crate::{
         LibraryItem, LibrarySource, ListBilibiliCredentialProfilesRequest,
         ListBilibiliCredentialProfilesResponse, ListBilibiliMoviesRequest,
         ListBilibiliResolutionCandidatesRequest, ListCacheRootsRequest, ListCacheRootsResponse,
-        ListLibraryItemsRequest, ListLibraryItemsResponse, ListMediaDirectoryChildrenRequest,
+        ListLibraryItemsRequest, ListLibraryItemsResponse, ListLocalMediaEntriesRequest,
+        ListLocalMediaEntriesResponse, ListMediaDirectoryChildrenRequest,
         ListMediaDirectoryChildrenResponse, ListTaskResultsRequest, ListTaskResultsResponse,
-        MediaDirectorySettingsSnapshot, OpenHlsPlaybackContextRequest, PageInfo,
+        LocalMediaEntry, MediaDirectorySettingsSnapshot, OpenHlsPlaybackContextRequest, PageInfo,
         PlaybackProgressIntent as ProtoPlaybackProgressIntent, PlaybackProtocol, PlaybackSource,
         ReportPlaybackProgressRequest, ReportPlaybackProgressResponse, RescanLibraryRequest,
         RescanLibraryResponse, ResolveBilibiliInputRequest, ResolverCustomEndpoint,
@@ -304,6 +305,10 @@ impl ServerService for ServerGrpcService {
                 .push(ServerCapability::MediaDirectorySettings.into());
             info.capabilities
                 .push(ServerCapability::MediaDirectoryFolderBrowsing.into());
+        }
+        if local_media_browsing_available(&self.state, request.remote_addr()) {
+            info.capabilities
+                .push(ServerCapability::LocalMediaBrowsing.into());
         }
 
         Ok(Response::new(info))
@@ -859,7 +864,11 @@ impl LibraryService for LibraryGrpcService {
         &self,
         request: Request<ListLibraryItemsRequest>,
     ) -> Result<Response<ListLibraryItemsResponse>, Status> {
-        let request = request.into_inner();
+        let browse_available = local_media_browsing_available(&self.state, request.remote_addr());
+        let mut request = request.into_inner();
+        if !browse_available && let Some(filter) = request.filter.as_mut() {
+            filter.exclude_read_only = false;
+        }
         let page_size = if request.page_size <= 0 {
             50
         } else {
@@ -928,6 +937,78 @@ impl LibraryService for LibraryGrpcService {
         Ok(Response::new(ListLibraryItemsResponse {
             items,
             next_page_token,
+        }))
+    }
+
+    async fn list_local_media_entries(
+        &self,
+        request: Request<ListLocalMediaEntriesRequest>,
+    ) -> Result<Response<ListLocalMediaEntriesResponse>, Status> {
+        let remote = request.remote_addr();
+        if !cfg!(unix) || !self.state.library.supports_http_range_playback() {
+            return Err(Status::failed_precondition(
+                "Local media browsing is unavailable on this platform.",
+            ));
+        }
+        if !is_lan_peer(remote) {
+            return Err(Status::permission_denied(
+                "Local media browsing is available only on the LAN.",
+            ));
+        }
+        let request = request.into_inner();
+        let root_id = request.root_id.clone();
+        let root_path = self
+            .state
+            .library
+            .read_only_media_root_path(&root_id)
+            .ok_or_else(|| {
+                Status::invalid_argument(
+                    "Local media browsing requires a registered read-only root ID.",
+                )
+            })?;
+        let mut page = self
+            .state
+            .library
+            .local_media_browse_control()
+            .list_local_media_entries(
+                remote,
+                root_id.clone(),
+                root_path,
+                request,
+                self.state.library.allowed_import_extensions(),
+            )
+            .await?;
+        let relative_paths = page
+            .entries
+            .iter()
+            .filter(|candidate| !candidate.is_directory)
+            .map(|candidate| candidate.relative_path.clone())
+            .collect();
+        let mut file_items = self
+            .state
+            .library
+            .read_only_items_for_paths(&root_id, relative_paths)
+            .await
+            .into_iter();
+        let entries = page
+            .entries
+            .drain(..)
+            .filter_map(|candidate| {
+                let item = if candidate.is_directory {
+                    None
+                } else {
+                    Some(file_items.next().flatten()?)
+                };
+                Some(LocalMediaEntry {
+                    name: candidate.name,
+                    relative_path: candidate.relative_path,
+                    item,
+                })
+            })
+            .collect();
+        Ok(Response::new(ListLocalMediaEntriesResponse {
+            entries,
+            next_after_name: page.next_after_name.take().unwrap_or_default(),
         }))
     }
 
@@ -2738,9 +2819,14 @@ impl CacheGrpcService {
 impl CacheService for CacheGrpcService {
     async fn list_cache_roots(
         &self,
-        _request: Request<ListCacheRootsRequest>,
+        request: Request<ListCacheRootsRequest>,
     ) -> Result<Response<ListCacheRootsResponse>, Status> {
-        let roots = self.state.library.cache_roots().await;
+        let mut roots = self.state.library.cache_roots().await;
+        if !is_lan_peer(request.remote_addr()) {
+            for root in &mut roots {
+                root.local_media_label.clear();
+            }
+        }
         Ok(Response::new(ListCacheRootsResponse { roots }))
     }
 
@@ -3496,6 +3582,10 @@ fn decode_page_token(page_token: &str) -> i64 {
         .ok()
         .filter(|offset| *offset > 0)
         .unwrap_or(0)
+}
+
+fn local_media_browsing_available(state: &AppState, remote: Option<std::net::SocketAddr>) -> bool {
+    cfg!(unix) && state.library.supports_http_range_playback() && is_lan_peer(remote)
 }
 
 fn filter_hls_library_items(
@@ -6519,7 +6609,7 @@ mod tests {
             DeleteLibraryItemRequest, GetBilibiliCredentialStatusRequest, GetLibraryItemRequest,
             GetPlaybackSourceRequest, GetResolverSettingsRequest, GetServerInfoRequest,
             LibraryFilter, LibrarySource, ListBilibiliResolutionCandidatesRequest,
-            ListLibraryItemsRequest, ListTaskResultsRequest, PageRequest,
+            ListCacheRootsRequest, ListLibraryItemsRequest, ListTaskResultsRequest, PageRequest,
             ResolveBilibiliInputRequest, ResolverCustomEndpoint, ServerCapability,
             StartBilibiliResolutionRequest, TaskKind, TaskResult, TaskState,
             UpdateResolverSettingsRequest,
@@ -13833,6 +13923,7 @@ mod tests {
                 filter: Some(LibraryFilter {
                     sources: vec![LibrarySource::Bilibili.into()],
                     search_text: String::new(),
+                    exclude_read_only: false,
                 }),
             }))
             .await
@@ -14143,6 +14234,7 @@ mod tests {
                 filter: Some(LibraryFilter {
                     sources: vec![LibrarySource::Bilibili.into()],
                     search_text: String::new(),
+                    exclude_read_only: false,
                 }),
             }))
             .await
@@ -18084,6 +18176,7 @@ mod tests {
                 filter: Some(LibraryFilter {
                     sources: vec![LibrarySource::Bilibili.into()],
                     search_text: String::new(),
+                    exclude_read_only: false,
                 }),
             }))
             .await
@@ -22424,6 +22517,7 @@ mod tests {
                 filter: Some(LibraryFilter {
                     sources: vec![LibrarySource::Bilibili.into()],
                     search_text: String::new(),
+                    exclude_read_only: false,
                 }),
             }))
             .await
@@ -22527,6 +22621,7 @@ mod tests {
                 filter: Some(LibraryFilter {
                     sources: vec![LibrarySource::Bilibili.into()],
                     search_text: String::new(),
+                    exclude_read_only: false,
                 }),
             }))
             .await
@@ -22602,6 +22697,100 @@ mod tests {
 
         assert_eq!(1, second_page.items.len());
         assert!(second_page.items[0].id.starts_with("local.default."));
+    }
+
+    #[tokio::test]
+    async fn non_lan_cannot_hide_imports_or_receive_local_media_root_labels() {
+        let temp = tempfile::tempdir().expect("temp dir should be created");
+        let base = temp
+            .path()
+            .canonicalize()
+            .unwrap_or_else(|_| PathBuf::from(temp.path()));
+        let cache_root = base.join("cache");
+        let imported_root = base.join("Imported");
+        fs::create_dir_all(&cache_root).expect("cache root should be created");
+        fs::create_dir_all(&imported_root).expect("import root should be created");
+        fs::write(cache_root.join("cached.mp4"), b"cache").expect("cache media should be created");
+        fs::write(imported_root.join("imported.mp4"), b"import")
+            .expect("import media should be created");
+        let imported_root = imported_root
+            .canonicalize()
+            .unwrap_or_else(|_| imported_root.clone());
+        let state = AppState::new(CacheServerOptions {
+            root_path: cache_root.clone(),
+            task_state_path: cache_root.join(".state").join("tasks.json"),
+            read_only_media_dirs: vec![imported_root],
+            bilibili_worker_enabled: false,
+            ..CacheServerOptions::default()
+        });
+        let remote = Some("203.0.113.7:4242".parse().expect("remote address"));
+
+        let mut roots_request = Request::new(ListCacheRootsRequest {});
+        roots_request
+            .extensions_mut()
+            .insert(tonic::transport::server::TcpConnectInfo {
+                local_addr: None,
+                remote_addr: remote,
+            });
+        let roots = CacheGrpcService::new(state.clone())
+            .list_cache_roots(roots_request)
+            .await
+            .expect("root listing should succeed")
+            .into_inner()
+            .roots;
+        let primary = roots
+            .iter()
+            .find(|root| root.id == "default")
+            .expect("primary root should be listed");
+        assert!(primary.local_media_label.is_empty());
+        let imported = roots
+            .iter()
+            .find(|root| root.label == "Read-only Media 1")
+            .expect("imported root should be listed");
+        assert!(imported.local_media_label.is_empty());
+        assert!(imported.path.is_empty());
+
+        let mut info_request = Request::new(GetServerInfoRequest {});
+        info_request
+            .extensions_mut()
+            .insert(tonic::transport::server::TcpConnectInfo {
+                local_addr: None,
+                remote_addr: remote,
+            });
+        let info = ServerGrpcService::new(state.clone())
+            .get_server_info(info_request)
+            .await
+            .expect("server info should succeed")
+            .into_inner();
+        assert!(
+            !info
+                .capabilities
+                .contains(&(ServerCapability::LocalMediaBrowsing as i32))
+        );
+
+        let mut list_request = Request::new(ListLibraryItemsRequest {
+            page_size: 10,
+            filter: Some(LibraryFilter {
+                exclude_read_only: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        list_request
+            .extensions_mut()
+            .insert(tonic::transport::server::TcpConnectInfo {
+                local_addr: None,
+                remote_addr: remote,
+            });
+        let items = LibraryGrpcService::new(state)
+            .list_library_items(list_request)
+            .await
+            .expect("library listing should succeed")
+            .into_inner()
+            .items;
+        assert_eq!(2, items.len());
+        assert!(items.iter().any(|item| item.read_only));
+        assert!(items.iter().any(|item| !item.read_only));
     }
 
     #[tokio::test]

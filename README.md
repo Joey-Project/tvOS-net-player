@@ -303,7 +303,9 @@ Optionally bind through a trusted LAN interface name with `--Cache:LanListenInte
 
 如果用 `launchd` 启动，在服务端 `ProgramArguments` 中将每个选项和对应的绝对路径分别作为一个字符串。SMB/NAS 先挂载到 Mac mini，确保服务进程有读取权限，然后重启服务，在电视上点 **Refresh**。Apple TV 不直接连接 SMB。媒体目录不要和可写缓存或其他已添加的媒体目录互相包含。
 
-也可添加 `--Cache:LanMediaBrowseRoot "/Volumes/Home NAS"`，允许可信 LAN 上的客户端在 **Media Folders** 里添加或移除这个父目录下的媒体目录。Apple TV 上打开 **Cache → Add Media Folder**，用遥控器选择授权根目录及其子目录，添加并保存后会刷新媒体列表。老版本服务端仍可在支持编辑时手动输入服务端上的绝对路径。可重复指定父目录；不配置时不开放远端设置。设置存于服务端，不需要每台电视分别添加。这个入口不鉴别 LAN 用户，任何能访问该 gRPC 接口的 LAN 客户端都可以修改，**不要通过公开的反向代理暴露设置 RPC**。启动参数直接指定的媒体目录仍由 Mac mini 管理；新增目录内的原始媒体文件保持只读。
+也可添加 `--Cache:LanMediaBrowseRoot "/Volumes/Home NAS"`，允许可信 LAN 上的客户端在 **Media Folders** 里添加或移除这个父目录下的媒体目录。Apple TV 上打开 **Local Media → Add Media Folder**，用遥控器选择授权根目录及其子目录，添加并保存。老版本服务端仍可在支持编辑时手动输入服务端上的绝对路径。可重复指定父目录；不配置时不开放远端设置。设置存于服务端，不需要每台电视分别添加。这个入口不鉴别 LAN 用户，任何能访问该 gRPC 接口的 LAN 客户端都可以修改，**不要通过公开的反向代理暴露设置 RPC**。启动参数直接指定的媒体目录仍由 Mac mini 管理；新增目录内的原始媒体文件保持只读。
+
+在 Apple TV 上，从 **Local Media** 选择已添加的目录，逐级进入子目录，点文件即可全屏播放。**Settings → Cache** 则用于查看下载缓存和 Bilibili 任务。按目录浏览需要支持该功能的新服务端；连接旧版服务端时，仍可从 **Settings → Cache → Cache Library** 播放原先列表里的文件。
 
 额外目录按后缀列出常见音视频文件，例如 `.mp4`、`.mov`、`.mkv`、`.webm`、`.avi`、`.ts`、`.ts2`、`.m2ts`、`.mp3`、`.m4a`、`.wav`、`.flac` 和 `.opus`。后缀不区分大小写；显式设置 `Cache:AllowedExtensions` 可以缩小这个范围，不能把字幕或播放列表纳入只读目录。不检查文件内容、不跟随目录内的软链接。
 

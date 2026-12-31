@@ -40,10 +40,12 @@ public final class CacheLibraryViewModel: ObservableObject {
     @Published public private(set) var supportsBilibiliPgcBrowse = false
     @Published public private(set) var supportsBilibiliPgcCatalog = false
     @Published public private(set) var supportsBilibiliPgcSearch = false
+    @Published public private(set) var supportsLocalMediaBrowsing = false
     @Published public private(set) var resolverSettingsEndpoint: CacheServerEndpoint?
     @Published public private(set) var mediaDirectorySettingsEndpoint: CacheServerEndpoint?
 
     private let defaults: UserDefaults
+    public let excludesImportedMedia: Bool
     private let clientFactory: @Sendable (CacheServerEndpoint) -> any CacheControlClient
     private let operationTimeout: Duration
     private var loadedEndpoint: CacheServerEndpoint?
@@ -62,12 +64,14 @@ public final class CacheLibraryViewModel: ObservableObject {
     public init(
         defaultServerAddressText: String? = nil,
         defaults: UserDefaults = .standard,
+        excludesImportedMedia: Bool = false,
         operationTimeout: Duration = .seconds(10),
         clientFactory: @escaping @Sendable (CacheServerEndpoint) -> any CacheControlClient = {
             GRPCCacheControlClient(endpoint: $0)
         }
     ) {
         self.defaults = defaults
+        self.excludesImportedMedia = excludesImportedMedia
         self.clientFactory = clientFactory
         self.operationTimeout = operationTimeout
         serverAddressText =
@@ -110,6 +114,16 @@ public final class CacheLibraryViewModel: ObservableObject {
 
     public var bilibiliPgcSearchEndpoint: CacheServerEndpoint? {
         guard supportsBilibiliPgcSearch,
+            let loadedEndpoint,
+            CacheServerEndpoint.normalized(from: serverAddressText) == loadedEndpoint
+        else {
+            return nil
+        }
+        return loadedEndpoint
+    }
+
+    public var localMediaBrowseEndpoint: CacheServerEndpoint? {
+        guard supportsLocalMediaBrowsing,
             let loadedEndpoint,
             CacheServerEndpoint.normalized(from: serverAddressText) == loadedEndpoint
         else {
@@ -246,11 +260,13 @@ public final class CacheLibraryViewModel: ObservableObject {
             let cacheRoots = try await Self.withOperationTimeout(operationTimeout) {
                 try await client.listCacheRoots()
             }
+            let excludeReadOnly = excludesImportedMedia && serverInfo.supportsLocalMediaBrowsing
             let libraryPage = try await Self.withOperationTimeout(operationTimeout) {
                 try await client.listLibraryItemsPage(
                     pageToken: "",
                     pageSize: Self.libraryPageSize,
-                    searchText: requestSearchText
+                    searchText: requestSearchText,
+                    excludeReadOnly: excludeReadOnly
                 )
             }
 
@@ -265,11 +281,15 @@ public final class CacheLibraryViewModel: ObservableObject {
             supportsBilibiliPgcBrowse = serverInfo.supportsBilibiliPgcBrowse
             supportsBilibiliPgcCatalog = serverInfo.supportsBilibiliPgcCatalog
             supportsBilibiliPgcSearch = serverInfo.supportsBilibiliPgcSearch
+            supportsLocalMediaBrowsing = serverInfo.supportsLocalMediaBrowsing
             resolverSettingsEndpoint = serverInfo.supportsResolverSettingsWrite ? endpoint : nil
             mediaDirectorySettingsEndpoint = serverInfo.supportsMediaDirectorySettings ? endpoint : nil
             self.cacheRoots = cacheRoots
             hlsCacheStatus = nil
-            items = libraryPage.items
+            items = Self.visibleLibraryItems(
+                libraryPage.items,
+                excludingReadOnly: excludeReadOnly
+            )
             nextPageToken = libraryPage.nextPageToken
             requestedLibraryPageTokens = [""]
             activeSearchText = requestedSearchText
@@ -291,6 +311,7 @@ public final class CacheLibraryViewModel: ObservableObject {
             supportsBilibiliPgcBrowse = false
             supportsBilibiliPgcCatalog = false
             supportsBilibiliPgcSearch = false
+            supportsLocalMediaBrowsing = false
             supportsResolverSettingsWrite = false
             resolverSettingsEndpoint = nil
             mediaDirectorySettingsEndpoint = nil
@@ -352,6 +373,7 @@ public final class CacheLibraryViewModel: ObservableObject {
         let requestedSearchText = activeSearchText
         let requestSearchText = Self.searchTextForRequest(requestedSearchText)
         let requestedPageToken = nextPageToken
+        let excludeReadOnly = shouldExcludeImportedMedia
         isLoading = true
         isLoadingMore = true
         errorMessage = nil
@@ -371,7 +393,8 @@ public final class CacheLibraryViewModel: ObservableObject {
                 try await client.listLibraryItemsPage(
                     pageToken: requestedPageToken,
                     pageSize: Self.libraryPageSize,
-                    searchText: requestSearchText
+                    searchText: requestSearchText,
+                    excludeReadOnly: excludeReadOnly
                 )
             }
 
@@ -389,7 +412,11 @@ public final class CacheLibraryViewModel: ObservableObject {
                 return
             }
 
-            items.append(contentsOf: libraryPage.items)
+            items.append(
+                contentsOf: Self.visibleLibraryItems(
+                    libraryPage.items,
+                    excludingReadOnly: excludeReadOnly
+                ))
             requestedLibraryPageTokens.insert(requestedPageToken)
             nextPageToken = libraryPage.nextPageToken
             statusMessage = loadedLibraryStatusMessage
@@ -474,12 +501,14 @@ public final class CacheLibraryViewModel: ObservableObject {
             items.removeAll { $0.id == item.id }
         } else {
             let requestSearchText = Self.searchTextForRequest(activeSearchText)
+            let excludeReadOnly = shouldExcludeImportedMedia
             do {
                 let libraryPage = try await Self.withOperationTimeout(operationTimeout) {
                     try await client.listLibraryItemsPage(
                         pageToken: "",
                         pageSize: Self.libraryPageSize,
-                        searchText: requestSearchText
+                        searchText: requestSearchText,
+                        excludeReadOnly: excludeReadOnly
                     )
                 }
 
@@ -487,7 +516,10 @@ public final class CacheLibraryViewModel: ObservableObject {
                     return false
                 }
 
-                items = libraryPage.items
+                items = Self.visibleLibraryItems(
+                    libraryPage.items,
+                    excludingReadOnly: excludeReadOnly
+                )
                 nextPageToken = libraryPage.nextPageToken
                 requestedLibraryPageTokens = [""]
             } catch {
@@ -747,6 +779,17 @@ public final class CacheLibraryViewModel: ObservableObject {
         Self.normalizedSearchText(searchText)
     }
 
+    private var shouldExcludeImportedMedia: Bool {
+        excludesImportedMedia && supportsLocalMediaBrowsing
+    }
+
+    private static func visibleLibraryItems(
+        _ items: [CacheLibraryItem],
+        excludingReadOnly: Bool
+    ) -> [CacheLibraryItem] {
+        excludingReadOnly ? items.filter { !$0.readOnly } : items
+    }
+
     private static func searchTextForRequest(_ text: String) -> String? {
         text.isEmpty ? nil : text
     }
@@ -801,6 +844,7 @@ public final class CacheLibraryViewModel: ObservableObject {
         supportsBilibiliPgcBrowse = false
         supportsBilibiliPgcCatalog = false
         supportsBilibiliPgcSearch = false
+        supportsLocalMediaBrowsing = false
         supportsResolverSettingsWrite = false
         resolverSettingsEndpoint = nil
         mediaDirectorySettingsEndpoint = nil
