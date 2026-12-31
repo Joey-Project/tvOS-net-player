@@ -9,16 +9,23 @@ public struct MediaDirectorySettingsSheet: View {
     @State private var selectedDirectoryIndex: Int?
     @State private var confirmationAction: ConfirmationAction?
     @State private var isBrowsingFolders: Bool
+    @FocusState private var focusedAction: FocusedAction?
 
     private let onSaved: () async -> Void
+    private let onClose: (() -> Void)?
+    private let exitRequestID: UUID?
 
     public init(
         endpoint: CacheServerEndpoint,
         startInFolderBrowser: Bool = false,
+        exitRequestID: UUID? = nil,
+        onClose: (() -> Void)? = nil,
         onSaved: @escaping () async -> Void
     ) {
         _model = StateObject(wrappedValue: MediaDirectorySettingsViewModel(endpoint: endpoint))
         _isBrowsingFolders = State(initialValue: startInFolderBrowser)
+        self.exitRequestID = exitRequestID
+        self.onClose = onClose
         self.onSaved = onSaved
     }
 
@@ -28,16 +35,23 @@ public struct MediaDirectorySettingsSheet: View {
                 .navigationTitle("Media Directories")
                 .toolbar { settingsToolbar }
         }
-        #if os(tvOS)
-            .onExitCommand(perform: requestDone)
-        #endif
         .task {
+            #if os(tvOS)
+                focusedAction = .done
+            #endif
             await model.load()
         }
         .onChange(of: model.directories) { _, _ in
             selectedDirectoryIndex = nil
         }
-        .interactiveDismissDisabled(model.hasChanges)
+        #if os(tvOS)
+            .onChange(of: exitRequestID) { _, _ in requestDone() }
+        #endif
+        #if os(tvOS)
+            .interactiveDismissDisabled(model.hasChanges || !canRequestDone)
+        #else
+            .interactiveDismissDisabled(model.hasChanges)
+        #endif
         .confirmationDialog(
             confirmationTitle,
             isPresented: Binding(
@@ -68,7 +82,8 @@ public struct MediaDirectorySettingsSheet: View {
                 Section {
                     Button("Done", action: requestDone)
                         .accessibilityIdentifier("media-directory-done")
-                        .disabled(model.isSaving)
+                        .focused($focusedAction, equals: .done)
+                        .disabled(!canRequestDone)
                     if let errorMessage = model.errorMessage {
                         Text(errorMessage)
                             .foregroundStyle(.red)
@@ -281,7 +296,7 @@ public struct MediaDirectorySettingsSheet: View {
             let didSave: Bool = await model.save()
             if didSave {
                 if closeAfterSave {
-                    dismiss()
+                    close()
                 }
                 await onSaved()
             }
@@ -299,6 +314,14 @@ public struct MediaDirectorySettingsSheet: View {
     private var canRemoveDirectory: Bool {
         guard let index = selectedDirectoryIndex else { return false }
         return canEdit && model.canRemoveDirectory(at: index)
+    }
+
+    private var canRequestDone: Bool {
+        #if os(tvOS)
+            return !model.isLoading && !model.isSaving && !model.isLoadingFolderChildren
+        #else
+            return !model.isSaving
+        #endif
     }
 
     private var confirmationTitle: String {
@@ -341,11 +364,11 @@ public struct MediaDirectorySettingsSheet: View {
     }
 
     private func requestDone() {
-        guard !model.isSaving else { return }
+        guard canRequestDone else { return }
         if model.hasChanges {
             confirmationAction = .done
         } else {
-            dismiss()
+            close()
         }
     }
 
@@ -354,7 +377,7 @@ public struct MediaDirectorySettingsSheet: View {
         confirmationAction = nil
         switch action {
         case .done:
-            dismiss()
+            close()
         case .reload:
             Task { await model.reload() }
         case nil:
@@ -362,8 +385,20 @@ public struct MediaDirectorySettingsSheet: View {
         }
     }
 
+    private func close() {
+        if let onClose {
+            onClose()
+        } else {
+            dismiss()
+        }
+    }
+
     private enum ConfirmationAction {
         case done
         case reload
+    }
+
+    private enum FocusedAction: Hashable {
+        case done
     }
 }

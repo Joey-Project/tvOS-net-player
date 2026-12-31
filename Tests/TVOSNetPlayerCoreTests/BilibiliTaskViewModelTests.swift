@@ -2006,7 +2006,7 @@ final class BilibiliTaskViewModelTests: XCTestCase {
         let candidate = makePgcEpisodeCandidate(
             selectionID: "episode:2347035",
             title: "PV1",
-            contentID: "2347035",
+            contentID: "ep2347035",
             index: 1
         )
 
@@ -2049,12 +2049,13 @@ final class BilibiliTaskViewModelTests: XCTestCase {
             serverAddressText: "mac-mini.local:50051"
         )
         XCTAssertTrue(didResolveLegacy)
+        XCTAssertEqual(legacyModel.resolvedCandidates.first?.contentID, "ep2347035")
         let legacyTarget = await legacyModel.playResolvedPgcCandidate(
             candidate,
             serverAddressText: "mac-mini.local:50051"
         )
         XCTAssertEqual(legacyTarget?.candidateSourceKind, "season_episode")
-        XCTAssertEqual(legacyTarget?.candidateContentID, "2347035")
+        XCTAssertEqual(legacyTarget?.candidateContentID, "ep2347035")
         let legacyReady = legacyTarget.flatMap { legacyModel.readyPgcPlaybackResult(for: $0) }
         XCTAssertEqual(legacyReady?.id, "bilibili-playback-v2-legacy")
 
@@ -2099,8 +2100,40 @@ final class BilibiliTaskViewModelTests: XCTestCase {
             pageInfo: CachePageInfo(totalSize: 1, nextPageToken: "", snapshotID: "pgc-v2-snap"),
             outputRevision: 1
         )
+        let resolutionSession = BilibiliResolutionSession(
+            id: "pgc-resolution-wire-session",
+            source: source,
+            title: "PV1",
+            sourceKind: "season",
+            createdAt: nil,
+            expiresAt: nil,
+            defaultCandidateToken: candidate.selectionID,
+            context: .default,
+            candidatesTruncated: false
+        )
+        let resolutionPage = BilibiliResolutionPage(
+            session: resolutionSession,
+            candidates: [
+                BilibiliResolutionCandidate(
+                    candidateToken: candidate.selectionID,
+                    title: candidate.title,
+                    subtitle: candidate.subtitle,
+                    sourceKind: "season_episode",
+                    identity: BilibiliContentIdentity(
+                        kind: .seasonEpisode,
+                        aid: 38005501,
+                        bvid: "BV1pgc38005501",
+                        cid: 11223344,
+                        epid: 2347035
+                    ),
+                    index: 1,
+                    durationSeconds: 60
+                )
+            ],
+            pageInfo: CachePageInfo(totalSize: 1, nextPageToken: "", snapshotID: "pgc-resolution-v2-snap")
+        )
         let outputV2Client = FakeBilibiliCacheControlClient(
-            resolveResponses: [.success(.fixture(source: source, sourceKind: "season", candidates: [candidate]))],
+            resolutionStartResponses: [.success(resolutionPage)],
             createResponses: [
                 .success(
                     .fixture(
@@ -2120,6 +2153,7 @@ final class BilibiliTaskViewModelTests: XCTestCase {
             serverAddressText: "mac-mini.local:50051"
         )
         XCTAssertTrue(didResolveV2)
+        XCTAssertEqual(outputV2Model.resolvedCandidates.first?.contentID, "ep2347035")
         let outputV2Target = await outputV2Model.playResolvedPgcCandidate(
             candidate,
             serverAddressText: "mac-mini.local:50051"
@@ -2149,7 +2183,93 @@ final class BilibiliTaskViewModelTests: XCTestCase {
                 candidateContentID: "9999999"
             )
             XCTAssertNil(outputV2Model.readyPgcPlaybackResult(for: wrongEpisodeTarget))
+
+            let malformedEpisodeTarget = BilibiliPgcPlaybackTarget(
+                taskID: target.taskID,
+                candidateSelectionID: "missing-selection",
+                candidateSourceKind: "season_episode",
+                candidateContentID: "ep2347035-extra"
+            )
+            XCTAssertNil(outputV2Model.readyPgcPlaybackResult(for: malformedEpisodeTarget))
+
+            let unrelatedKindTarget = BilibiliPgcPlaybackTarget(
+                taskID: target.taskID,
+                candidateSelectionID: "missing-selection",
+                candidateSourceKind: "video_page",
+                candidateContentID: "ep2347035"
+            )
+            XCTAssertNil(outputV2Model.readyPgcPlaybackResult(for: unrelatedKindTarget))
         }
+
+        let duplicateEpisodeResult = CacheTaskResult(
+            id: "bilibili-playback-v2-output-duplicate",
+            state: "TASK_STATE_COMPLETED",
+            title: "PV1 duplicate",
+            subtitle: "",
+            progress: nil,
+            problem: nil,
+            libraryItemID: "bilibili.hls.bilibili-playback-v2-output-duplicate",
+            playbackSource: CachePlaybackSource(
+                itemID: "bilibili.hls.bilibili-playback-v2-output-duplicate",
+                variantID: "dash-v64",
+                playbackProtocol: "PLAYBACK_PROTOCOL_HLS",
+                uri: "http://mac-mini.local:38686/hls/bilibili-playback-v2-output-duplicate/master.m3u8"
+            ),
+            artifacts: [],
+            createdAt: nil,
+            updatedAt: nil,
+            subject: CacheTaskResultSubject(
+                provider: "bilibili",
+                kind: "season_episode",
+                id: "ep2347035",
+                index: 1
+            ),
+            providerDetails: nil
+        )
+        let ambiguousSummary = CacheTaskOutputSummary(
+            revision: 1,
+            resultCount: 2,
+            terminalResultCount: 2,
+            successfulResultCount: 2,
+            failedResultCount: 0,
+            cancelledResultCount: 0,
+            availableArtifactCount: 0,
+            primaryResultID: pagedResult.id
+        )
+        let ambiguousPage = CacheTaskResultsPage(
+            results: [pagedResult, duplicateEpisodeResult],
+            pageInfo: CachePageInfo(totalSize: 2, nextPageToken: "", snapshotID: "pgc-v2-ambiguous-snap"),
+            outputRevision: 1
+        )
+        let ambiguousClient = FakeBilibiliCacheControlClient(
+            resolutionStartResponses: [.success(resolutionPage)],
+            createResponses: [
+                .success(
+                    .fixture(
+                        id: "bilibili-playback-v2-output",
+                        source: source,
+                        state: "TASK_STATE_COMPLETED",
+                        libraryItemID: "bilibili.hls.bilibili-playback-v2-output",
+                        outputSummary: ambiguousSummary
+                    ))
+            ],
+            taskResultPagesByTaskID: ["bilibili-playback-v2-output": [ambiguousPage]],
+            suspendsTaskResultResponses: true
+        )
+        let ambiguousModel = BilibiliTaskViewModel(clientFactory: { _ in ambiguousClient })
+        let didResolveAmbiguous = await ambiguousModel.resolvePgcSeason(
+            seasonID: 119759,
+            serverAddressText: "mac-mini.local:50051"
+        )
+        XCTAssertTrue(didResolveAmbiguous)
+        let ambiguousTarget = await ambiguousModel.playResolvedPgcCandidate(
+            candidate,
+            serverAddressText: "mac-mini.local:50051"
+        )
+        await ambiguousClient.waitForTaskResultRequestCount(1)
+        await ambiguousClient.completeNextTaskResult(with: .success(ambiguousPage))
+        await waitUntil(ambiguousModel.taskResults.count == 2)
+        XCTAssertNil(ambiguousTarget.flatMap { ambiguousModel.readyPgcPlaybackResult(for: $0) })
     }
 
     func testCancelledPgcSeasonDoesNotInstallLateCandidates() async {

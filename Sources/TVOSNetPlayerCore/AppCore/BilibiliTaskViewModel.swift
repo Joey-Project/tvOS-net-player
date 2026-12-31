@@ -2621,7 +2621,13 @@ public final class BilibiliTaskViewModel: ObservableObject {
             return nil
         }
 
-        guard candidate.sourceKind == "season_episode", candidate.contentID == String(episodeID) else {
+        guard candidate.sourceKind == "season_episode",
+            Self.matchesPgcContentIdentity(
+                sourceKind: candidate.sourceKind,
+                resultContentID: String(episodeID),
+                candidateContentID: candidate.contentID
+            )
+        else {
             errorMessage = "The cache server resolved a different episode than the published timetable entry."
             statusMessage = "Published episode identity did not match."
             return nil
@@ -2721,12 +2727,18 @@ public final class BilibiliTaskViewModel: ObservableObject {
             return exactSelectionMatch
         }
 
+        let subjectMatches = readyResults.filter {
+            $0.sourceKind == target.candidateSourceKind
+                && Self.matchesPgcContentIdentity(
+                    sourceKind: $0.sourceKind,
+                    resultContentID: $0.contentID,
+                    candidateContentID: target.candidateContentID
+                )
+        }
         if !target.candidateSourceKind.isEmpty,
             !target.candidateContentID.isEmpty,
-            let subjectMatch = readyResults.first(where: {
-                $0.sourceKind == target.candidateSourceKind
-                    && $0.contentID == target.candidateContentID
-            })
+            subjectMatches.count == 1,
+            let subjectMatch = subjectMatches.first
         {
             return subjectMatch
         }
@@ -2739,12 +2751,45 @@ public final class BilibiliTaskViewModel: ObservableObject {
                 || only.sourceKind == target.candidateSourceKind,
             only.contentID.isEmpty
                 || target.candidateContentID.isEmpty
-                || only.contentID == target.candidateContentID
+                || Self.matchesPgcContentIdentity(
+                    sourceKind: only.sourceKind,
+                    resultContentID: only.contentID,
+                    candidateContentID: target.candidateContentID
+                )
         {
             return only
         }
 
         return nil
+    }
+
+    private static func matchesPgcContentIdentity(
+        sourceKind: String,
+        resultContentID: String,
+        candidateContentID: String
+    ) -> Bool {
+        guard sourceKind == "season_episode" else {
+            return resultContentID == candidateContentID
+        }
+
+        if resultContentID == candidateContentID {
+            return true
+        }
+
+        return episodeID(from: resultContentID) != nil
+            && episodeID(from: resultContentID) == episodeID(from: candidateContentID)
+    }
+
+    private static func episodeID(from contentID: String) -> UInt64? {
+        let digits = contentID.hasPrefix("ep") ? String(contentID.dropFirst(2)) : contentID
+        guard !digits.isEmpty,
+            digits.allSatisfy(\.isNumber),
+            let episodeID = UInt64(digits),
+            episodeID > 0
+        else {
+            return nil
+        }
+        return episodeID
     }
 
     public func resolvedPgcEpisode(
@@ -5802,7 +5847,9 @@ private extension BilibiliTaskResultItem {
 private extension BilibiliResolutionCandidate {
     var resolvedCandidate: BilibiliResolvedCandidate {
         let contentID: String
-        if !identity.bvid.isEmpty {
+        if sourceKind == "season_episode", identity.epid > 0 {
+            contentID = "ep\(identity.epid)"
+        } else if !identity.bvid.isEmpty {
             contentID = identity.bvid
         } else if identity.aid > 0 {
             contentID = "av\(identity.aid)"

@@ -18,7 +18,10 @@ struct ContentView: View {
     @State private var pendingDeleteItem: CacheLibraryItem?
     @State private var selectedHomeTab: HomeTab
     @State private var activeFullscreen: FullscreenRoute?
-    @State private var lastFullscreenRoute: FullscreenRoute?
+    @State private var presentedFullscreenRoute: FullscreenRoute?
+    @State private var mediaDirectoryPresentation: MediaDirectorySettingsPresentation?
+    @State private var mediaDirectoryExitRequestID: UUID?
+    @Namespace private var mediaDirectoryFocusScope
     @State private var pgcBrowsePresentationID = UUID()
     @State private var pgcResolutionTask: Task<Void, Never>?
     @State private var pgcResolutionPresentationID: UUID?
@@ -39,9 +42,6 @@ struct ContentView: View {
     @State private var candidateFlowEndpoint: CacheServerEndpoint?
     @State private var isLoginQRPresented = false
     @State private var isResolverSettingsPresented = false
-    @State private var isMediaDirectorySettingsPresented = false
-    @State private var mediaDirectoryStartsInFolderBrowser = false
-    @State private var mediaDirectorySettingsSheetEndpoint: CacheServerEndpoint?
     @State private var isMovieFiltersPresented = false
     @State private var activePgcFilterKind: BilibiliPgcIndexKind?
     @State private var activePgcSearchScope: BilibiliPgcSearchScope?
@@ -99,20 +99,37 @@ struct ContentView: View {
         }
     }
 
-    private enum FullscreenRoute: String, Identifiable {
+    private enum FullscreenRoute: Identifiable, Equatable {
         case cacheLibrary
         case bilibiliCandidates
         case pgcEpisodes
         case bilibiliResults
         case player
 
-        var id: String { rawValue }
+        var id: String {
+            switch self {
+            case .cacheLibrary: "cacheLibrary"
+            case .bilibiliCandidates: "bilibiliCandidates"
+            case .pgcEpisodes: "pgcEpisodes"
+            case .bilibiliResults: "bilibiliResults"
+            case .player: "player"
+            }
+        }
+    }
+
+    private struct MediaDirectorySettingsPresentation: Identifiable, Equatable {
+        let id = UUID()
+        let endpoint: CacheServerEndpoint
+        let startsInFolderBrowser: Bool
+        let returnFocus: FocusedControl
     }
 
     private enum FocusedControl: Hashable {
         case cacheServerField
         case refreshButton
         case cacheLibraryOpen
+        case mediaDirectoryAdd
+        case mediaDirectorySettings
         case resumeActivePlayback(HomeTab)
         case animeTimetableOpen
         case movieIndexOpen
@@ -206,37 +223,62 @@ struct ContentView: View {
     }
 
     var body: some View {
-        settingsSheetsHomeTabView
-            .sheet(isPresented: $isMovieFiltersPresented) {
-                BilibiliMovieFiltersSheet(model: pgcBrowseModel) { query in
-                    Task { await pgcBrowseModel.applyMovieQuery(query) }
+        ZStack {
+            settingsSheetsHomeTabView
+                .opacity(mediaDirectoryPresentation == nil ? 1 : 0)
+                .allowsHitTesting(mediaDirectoryPresentation == nil)
+                .disabled(mediaDirectoryPresentation != nil)
+                .accessibilityHidden(mediaDirectoryPresentation != nil)
+            if let presentation = mediaDirectoryPresentation {
+                MediaDirectorySettingsSheet(
+                    endpoint: presentation.endpoint,
+                    startInFolderBrowser: presentation.startsInFolderBrowser,
+                    exitRequestID: mediaDirectoryExitRequestID,
+                    onClose: { closeMediaDirectorySettings(presentation) }
+                ) {
+                    _ = await cacheModel.refresh()
                 }
+                .focusScope(mediaDirectoryFocusScope)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Color.black.ignoresSafeArea())
+                .zIndex(1)
+                #if os(tvOS)
+                    .onExitCommand { requestMediaDirectoryClose() }
+                #endif
+                .preferredColorScheme(.dark)
             }
-            .sheet(item: $activePgcFilterKind) { kind in
-                BilibiliPgcFiltersSheet(
-                    kind: kind,
-                    title: pgcFilterSheetTitle(for: kind),
-                    model: pgcBrowseModel
-                ) { query in
-                    Task { await pgcBrowseModel.applyCatalogQuery(query, for: kind) }
+        }
+        .background(Color.black.ignoresSafeArea())
+        .sheet(isPresented: $isMovieFiltersPresented) {
+            BilibiliMovieFiltersSheet(model: pgcBrowseModel) { query in
+                Task { await pgcBrowseModel.applyMovieQuery(query) }
+            }
+        }
+        .sheet(item: $activePgcFilterKind) { kind in
+            BilibiliPgcFiltersSheet(
+                kind: kind,
+                title: pgcFilterSheetTitle(for: kind),
+                model: pgcBrowseModel
+            ) { query in
+                Task { await pgcBrowseModel.applyCatalogQuery(query, for: kind) }
+            }
+        }
+        .sheet(item: $activePgcSearchScope) { scope in
+            BilibiliPgcSearchSheet(
+                model: pgcBrowseModel,
+                initialScope: scope,
+                canSelectTitle: bilibiliModel.canPreparePgcSeason && cacheModel.bilibiliPgcBrowseEndpoint != nil,
+                isResolving: bilibiliModel.isResolving,
+                resolutionError: pgcSeasonResolutionError,
+                onSearchContextChanged: {
+                    failedPgcSeason = nil
+                    pgcSeasonResolutionError = nil
                 }
+            ) { title in
+                activePgcSearchScope = nil
+                selectPgcTitle(title, fromSearch: true)
             }
-            .sheet(item: $activePgcSearchScope) { scope in
-                BilibiliPgcSearchSheet(
-                    model: pgcBrowseModel,
-                    initialScope: scope,
-                    canSelectTitle: bilibiliModel.canPreparePgcSeason && cacheModel.bilibiliPgcBrowseEndpoint != nil,
-                    isResolving: bilibiliModel.isResolving,
-                    resolutionError: pgcSeasonResolutionError,
-                    onSearchContextChanged: {
-                        failedPgcSeason = nil
-                        pgcSeasonResolutionError = nil
-                    }
-                ) { title in
-                    activePgcSearchScope = nil
-                    selectPgcTitle(title, fromSearch: true)
-                }
-            }
+        }
     }
 
     private var settingsSheetsHomeTabView: some View {
@@ -250,19 +292,6 @@ struct ContentView: View {
             .sheet(isPresented: $isResolverSettingsPresented) {
                 if let endpoint = cacheModel.resolverSettingsEndpoint {
                     ResolverSettingsSheet(endpoint: endpoint)
-                }
-            }
-            .sheet(
-                isPresented: $isMediaDirectorySettingsPresented,
-                onDismiss: refreshAfterMediaDirectorySettingsDismissal
-            ) {
-                if let endpoint = mediaDirectorySettingsSheetEndpoint {
-                    MediaDirectorySettingsSheet(
-                        endpoint: endpoint,
-                        startInFolderBrowser: mediaDirectoryStartsInFolderBrowser
-                    ) {
-                        _ = await cacheModel.refresh()
-                    }
                 }
             }
     }
@@ -359,11 +388,6 @@ struct ContentView: View {
 
     private var navigationObservedHomeTabView: some View {
         taskObservedHomeTabView
-            .onChange(of: activeFullscreen) { _, route in
-                if let route {
-                    lastFullscreenRoute = route
-                }
-            }
             .onChange(of: selectedHomeTab) { oldTab, newTab in
                 handleSelectedHomeTabChange(from: oldTab, to: newTab)
             }
@@ -480,16 +504,34 @@ struct ContentView: View {
         }
     }
 
-    private func presentMediaDirectorySettings(startInFolderBrowser: Bool = false) {
-        guard let endpoint = cacheModel.mediaDirectorySettingsEndpoint else { return }
-        mediaDirectorySettingsSheetEndpoint = endpoint
-        mediaDirectoryStartsInFolderBrowser = startInFolderBrowser
-        isMediaDirectorySettingsPresented = true
+    private func presentMediaDirectorySettings(
+        startInFolderBrowser: Bool = false,
+        returnFocus: FocusedControl
+    ) {
+        guard canPresentFullscreen,
+            !isPlaybackPresentationPending,
+            let endpoint = cacheModel.mediaDirectorySettingsEndpoint
+        else { return }
+        mediaDirectoryPresentation = MediaDirectorySettingsPresentation(
+            endpoint: endpoint,
+            startsInFolderBrowser: startInFolderBrowser,
+            returnFocus: returnFocus
+        )
     }
 
-    private func refreshAfterMediaDirectorySettingsDismissal() {
-        guard let openedEndpoint = mediaDirectorySettingsSheetEndpoint else { return }
-        mediaDirectorySettingsSheetEndpoint = nil
+    private func requestMediaDirectoryClose() {
+        mediaDirectoryExitRequestID = UUID()
+    }
+
+    private func closeMediaDirectorySettings(_ presentation: MediaDirectorySettingsPresentation) {
+        guard mediaDirectoryPresentation == presentation else { return }
+        mediaDirectoryPresentation = nil
+        focusedControl = presentation.returnFocus
+        refreshAfterMediaDirectorySettingsDismissal(openedEndpoint: presentation.endpoint)
+        presentPendingPlaybackIfReady()
+    }
+
+    private func refreshAfterMediaDirectorySettingsDismissal(openedEndpoint: CacheServerEndpoint) {
         guard
             cacheModel.mediaDirectorySettingsEndpoint != openedEndpoint,
             cacheModel.hasServerAddress
@@ -524,12 +566,16 @@ struct ContentView: View {
     private var mediaDirectoryEntry: some View {
         VStack(alignment: .leading, spacing: 6) {
             Button {
-                presentMediaDirectorySettings(startInFolderBrowser: true)
+                presentMediaDirectorySettings(
+                    startInFolderBrowser: true,
+                    returnFocus: .mediaDirectoryAdd
+                )
             } label: {
                 Label("Add Media Folder", systemImage: "folder.badge.plus")
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
             .buttonStyle(.borderedProminent)
+            .focused($focusedControl, equals: .mediaDirectoryAdd)
             .disabled(cacheModel.mediaDirectorySettingsEndpoint == nil)
             .accessibilityIdentifier("media-directory-add")
             .accessibilityHint("Connect to a cache server that supports media folders in Settings.")
@@ -635,11 +681,12 @@ struct ContentView: View {
 
                     if cacheModel.mediaDirectorySettingsEndpoint != nil {
                         Button {
-                            presentMediaDirectorySettings()
+                            presentMediaDirectorySettings(returnFocus: .mediaDirectorySettings)
                         } label: {
                             Label("Media Folders", systemImage: "folder")
                         }
                         .buttonStyle(.bordered)
+                        .focused($focusedControl, equals: .mediaDirectorySettings)
                         .accessibilityIdentifier("media-directory-settings")
                     }
                 }
@@ -680,8 +727,14 @@ struct ContentView: View {
         .accessibilityIdentifier("settings-tab-content")
     }
 
+    private var canPresentFullscreen: Bool {
+        activeFullscreen == nil && presentedFullscreenRoute == nil && mediaDirectoryPresentation == nil
+    }
+
     private func presentFullscreen(_ route: FullscreenRoute) {
-        guard activeFullscreen == nil else { return }
+        guard canPresentFullscreen else { return }
+        // Keep the route until onDismiss; the binding becomes nil before that callback.
+        presentedFullscreenRoute = route
         activeFullscreen = route
     }
 
@@ -694,8 +747,8 @@ struct ContentView: View {
     }
 
     private func handleFullscreenDismissal() {
-        let route = lastFullscreenRoute
-        lastFullscreenRoute = nil
+        let route = presentedFullscreenRoute
+        presentedFullscreenRoute = nil
         switch route {
         case .cacheLibrary:
             focusedControl = .cacheLibraryOpen
@@ -757,7 +810,7 @@ struct ContentView: View {
     }
 
     private func resumeActivePlayback() {
-        guard canResumeActivePlayback, activeFullscreen == nil else { return }
+        guard canResumeActivePlayback, canPresentFullscreen else { return }
         if let checkpoint = retainedFullscreenPosition,
             model.player === checkpoint.player,
             checkpoint.player.currentItem === checkpoint.item
@@ -775,7 +828,7 @@ struct ContentView: View {
         }
         playbackReturnTab = selectedHomeTab
         playbackReturnFocus = .resumeActivePlayback(selectedHomeTab)
-        activeFullscreen = .player
+        presentFullscreen(.player)
     }
 
     private func captureFullscreenPosition(from player: AVPlayer?) {
@@ -892,12 +945,12 @@ struct ContentView: View {
         guard isPlaybackPresentationPending,
             model.player != nil,
             !model.isPlaybackPositionUnrestored,
-            activeFullscreen == nil
+            canPresentFullscreen
         else {
             return
         }
         isPlaybackPresentationPending = false
-        activeFullscreen = .player
+        presentFullscreen(.player)
     }
 
     private func selectPgcTitle(_ title: BilibiliPgcTitle, fromSearch: Bool = false) {
