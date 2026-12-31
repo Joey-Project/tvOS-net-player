@@ -2111,7 +2111,8 @@ final class BilibiliTaskViewModelTests: XCTestCase {
                         outputSummary: summary
                     ))
             ],
-            taskResultPagesByTaskID: ["bilibili-playback-v2-output": [page]]
+            taskResultPagesByTaskID: ["bilibili-playback-v2-output": [page]],
+            suspendsTaskResultResponses: true
         )
         let outputV2Model = BilibiliTaskViewModel(clientFactory: { _ in outputV2Client })
         let didResolveV2 = await outputV2Model.resolvePgcSeason(
@@ -2123,12 +2124,24 @@ final class BilibiliTaskViewModelTests: XCTestCase {
             candidate,
             serverAddressText: "mac-mini.local:50051"
         )
+        await outputV2Client.waitForTaskResultRequestCount(1)
+        XCTAssertTrue(outputV2Model.taskResults.isEmpty)
+        await outputV2Client.completeNextTaskResult(with: .success(page))
         await waitUntil(outputV2Model.taskResults.count == 1)
         let outputV2Ready = outputV2Target.flatMap { outputV2Model.readyPgcPlaybackResult(for: $0) }
         XCTAssertEqual(outputV2Ready?.id, "bilibili-playback-v2-output")
+        XCTAssertEqual(outputV2Ready?.contentID, "2347035")
 
         // Case 3: Mismatched episode contentID must not auto-launch
         if let target = outputV2Target {
+            let staleTaskTarget = BilibiliPgcPlaybackTarget(
+                taskID: "different-task",
+                candidateSelectionID: target.candidateSelectionID,
+                candidateSourceKind: target.candidateSourceKind,
+                candidateContentID: target.candidateContentID
+            )
+            XCTAssertNil(outputV2Model.readyPgcPlaybackResult(for: staleTaskTarget))
+
             let wrongEpisodeTarget = BilibiliPgcPlaybackTarget(
                 taskID: target.taskID,
                 candidateSelectionID: "episode:9999999",
