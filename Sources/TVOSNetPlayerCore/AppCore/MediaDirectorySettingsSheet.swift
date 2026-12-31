@@ -10,6 +10,9 @@ public struct MediaDirectorySettingsSheet: View {
     @State private var confirmationAction: ConfirmationAction?
     @State private var isBrowsingFolders: Bool
     @FocusState private var focusedAction: FocusedAction?
+    #if os(tvOS)
+        @FocusState private var focusedFolderItem: String?
+    #endif
 
     private let onSaved: () async -> Void
     private let onClose: (() -> Void)?
@@ -40,6 +43,11 @@ public struct MediaDirectorySettingsSheet: View {
                 focusedAction = .done
             #endif
             await model.load()
+            #if os(tvOS)
+                if isBrowsingFolders, let path = model.browsedDirectoryPath {
+                    focusBrowserEntry(for: path)
+                }
+            #endif
         }
         .onChange(of: model.directories) { _, _ in
             selectedDirectoryIndex = nil
@@ -176,11 +184,12 @@ public struct MediaDirectorySettingsSheet: View {
             } else {
                 ForEach(model.allowedBaseDirectories, id: \.self) { root in
                     Button {
-                        Task { await model.openFolder(root) }
+                        openFolder(root)
                     } label: {
                         Label(root, systemImage: "externaldrive")
                     }
                     .disabled(!canBrowse)
+                    .accessibilityIdentifier("media-directory-root-\(root)")
                 }
             }
             if let currentPath = model.browsedDirectoryPath {
@@ -189,14 +198,21 @@ public struct MediaDirectorySettingsSheet: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(2)
                 Button {
-                    Task { await model.openParentFolder() }
+                    openParentFolder()
                 } label: {
                     Label("Parent Folder", systemImage: "arrow.up")
                 }
                 .disabled(!canBrowse || !model.canNavigateToParent)
+                #if os(tvOS)
+                    .focused($focusedFolderItem, equals: "parent")
+                    .accessibilityIdentifier("media-directory-parent-folder")
+                #endif
                 Button("Add this Folder", action: addBrowsedDirectory)
                     .disabled(!model.canAddBrowsedDirectory)
                     .accessibilityIdentifier("media-directory-add-folder")
+                    #if os(tvOS)
+                        .focused($focusedFolderItem, equals: "add-folder")
+                    #endif
                 #if os(tvOS)
                     if isBrowsingFolders && model.hasChanges {
                         saveButton
@@ -213,11 +229,15 @@ public struct MediaDirectorySettingsSheet: View {
                 }
                 ForEach(model.childDirectories) { directory in
                     Button {
-                        Task { await model.openFolder(directory.path) }
+                        openFolder(directory.path)
                     } label: {
                         Label(directory.name, systemImage: "folder")
                     }
                     .disabled(!canBrowse)
+                    #if os(tvOS)
+                        .focused($focusedFolderItem, equals: folderFocusID(directory.path))
+                        .accessibilityIdentifier("media-directory-child-\(directory.name)")
+                    #endif
                 }
                 if model.nextFolderPageAfterName != nil {
                     Button("Load More Folders") {
@@ -283,6 +303,50 @@ public struct MediaDirectorySettingsSheet: View {
             selectedDirectoryIndex = nil
         }
     }
+
+    private func openFolder(_ path: String) {
+        Task {
+            await model.openFolder(path)
+            #if os(tvOS)
+                focusBrowserEntry(for: path)
+            #endif
+        }
+    }
+
+    private func openParentFolder() {
+        guard let previousPath = model.browsedDirectoryPath else { return }
+        Task {
+            await model.openParentFolder()
+            #if os(tvOS)
+                if let parentPath = model.browsedDirectoryPath {
+                    focusBrowserEntry(for: parentPath, preferredChildPath: previousPath)
+                }
+            #endif
+        }
+    }
+
+    #if os(tvOS)
+        private func focusBrowserEntry(for path: String, preferredChildPath: String? = nil) {
+            guard model.browsedDirectoryPath == path, model.didLoadFolderChildren else { return }
+            if let preferredChildPath,
+                model.childDirectories.contains(where: { $0.path == preferredChildPath })
+            {
+                focusedFolderItem = folderFocusID(preferredChildPath)
+            } else if let firstChild = model.childDirectories.first {
+                focusedFolderItem = folderFocusID(firstChild.path)
+            } else if model.canAddBrowsedDirectory {
+                focusedFolderItem = "add-folder"
+            } else if model.canNavigateToParent {
+                focusedFolderItem = "parent"
+            } else {
+                focusedFolderItem = "add-folder"
+            }
+        }
+
+        private func folderFocusID(_ path: String) -> String {
+            "child:\(path)"
+        }
+    #endif
 
     private func removeDirectory() {
         guard let index = selectedDirectoryIndex else { return }

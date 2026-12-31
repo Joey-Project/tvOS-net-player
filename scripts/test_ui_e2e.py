@@ -1869,7 +1869,36 @@ class RunnerContractTests(unittest.TestCase):
         self.assertEqual(options["--Cache:BonjourEnabled"], "false")
         self.assertEqual(options["--Cache:AllowBilibiliLoginSessions"], "false")
         self.assertEqual(options["--Cache:BilibiliWorkerEnabled"], "false")
+        self.assertNotIn("--Cache:ReadOnlyMediaDir", options)
+        self.assertNotIn("--Cache:LanMediaBrowseRoot", options)
         self.assertFalse(any("credential" in arg.lower() for arg in args))
+
+    def test_server_cli_accepts_explicit_local_media_fixture_paths_as_a_pair(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            read_only = root / "ReadOnlyMedia"
+            browse_root = root / "LanMediaBrowseRoot"
+            argv = ui_e2e.build_server_argv(
+                Path("/server"),
+                cache_dir=root / "Cache",
+                state_dir=root / "State",
+                grpc_port=41001,
+                media_port=41002,
+                read_only_media_dir=read_only,
+                lan_media_browse_root=browse_root,
+            )
+            options = dict(zip(argv[1::2], argv[2::2], strict=True))
+            self.assertEqual(options["--Cache:ReadOnlyMediaDir"], str(read_only))
+            self.assertEqual(options["--Cache:LanMediaBrowseRoot"], str(browse_root))
+            with self.assertRaisesRegex(ui_e2e.UIE2EError, "requires both"):
+                ui_e2e.build_server_argv(
+                    Path("/server"),
+                    cache_dir=root / "Cache",
+                    state_dir=root / "State",
+                    grpc_port=41001,
+                    media_port=41002,
+                    read_only_media_dir=read_only,
+                )
 
     def test_xcresulttool_commands_use_supported_default_json_output(self) -> None:
         for kind in ("summary", "tests"):
@@ -1919,7 +1948,7 @@ class XcresultValidationTests(unittest.TestCase):
             ]
         }
 
-    def test_platform_case_matrix_requires_five_cases_without_dropping_existing_coverage(self) -> None:
+    def test_platform_case_matrix_keeps_exact_platform_coverage(self) -> None:
         task_watch_cases = (
             "testAutomaticTaskWatchRecoversWithoutResubmission",
             "testManualTaskWatchReconnectPreservesPlayback",
@@ -1933,7 +1962,11 @@ class XcresultValidationTests(unittest.TestCase):
         )
         self.assertEqual(
             ui_e2e.EXPECTED_CASES_BY_PLATFORM["tvos"],
-            task_watch_cases + ("testRemoteConnectPageSelectAndPlayRealFixture",),
+            task_watch_cases
+            + (
+                "testRemoteConnectPageSelectAndPlayRealFixture",
+                ui_e2e.TVOS_LOCAL_MEDIA_CASE,
+            ),
         )
 
     def test_documented_ui_bundle_with_case_attachments_counts_execution(self) -> None:
@@ -2076,6 +2109,25 @@ class TaskFixtureOrchestrationTests(unittest.TestCase):
                 for name in ("automatic", "manual", "silent", "resumption")
             },
         }
+
+    def test_local_media_fixture_copies_one_readonly_file_and_builds_picker_tree(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            work_dir = Path(directory)
+            cache_dir = work_dir / "Cache"
+            cache_dir.mkdir()
+            source = cache_dir / "Fixture 055.mp4"
+            source.write_bytes(b"silent fixture")
+
+            read_only, browse_root = ui_e2e.create_local_media_fixture(work_dir, cache_dir)
+
+            imported_files = list(read_only.rglob("*.mp4"))
+            self.assertEqual(imported_files, [read_only / "Nested" / "Fixture 055.mp4"])
+            self.assertEqual(imported_files[0].read_bytes(), source.read_bytes())
+            self.assertEqual(imported_files[0].stat().st_mode & 0o777, 0o444)
+            self.assertTrue(
+                (browse_root / "Local Media Picker" / "Nested Picker Folder").is_dir()
+            )
+            self.assertEqual(list(browse_root.rglob("*.mp4")), [])
 
     def test_fixture_command_requires_loopback_mp4_route(self) -> None:
         media_url = ui_e2e.build_rust_fixture_media_url(43211)

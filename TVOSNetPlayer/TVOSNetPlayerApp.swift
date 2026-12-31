@@ -71,7 +71,8 @@ private struct ProductionAppRoot: View {
         _cacheModel = StateObject(
             wrappedValue: CacheLibraryViewModel(
                 defaultServerAddressText: defaultServerAddressText,
-                defaults: defaults
+                defaults: defaults,
+                excludesImportedMedia: true
             )
         )
         _discoveryModel = StateObject(wrappedValue: CacheServerDiscoveryViewModel())

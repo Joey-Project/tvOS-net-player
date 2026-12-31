@@ -14,6 +14,33 @@ public struct CacheLibraryItemsPage: Equatable, Sendable {
     }
 }
 
+public struct LocalMediaEntry: Identifiable, Equatable, Sendable {
+    public let name: String
+    public let relativePath: String
+    public let item: CacheLibraryItem?
+
+    public var id: String { relativePath }
+    public var isDirectory: Bool { item == nil }
+
+    public init(name: String, relativePath: String, item: CacheLibraryItem?) {
+        self.name = name
+        self.relativePath = relativePath
+        self.item = item
+    }
+}
+
+public struct LocalMediaEntriesPage: Equatable, Sendable {
+    public let entries: [LocalMediaEntry]
+    public let nextAfterName: String?
+
+    public init(entries: [LocalMediaEntry], nextAfterName: String?) {
+        self.entries = entries
+        self.nextAfterName = (nextAfterName?.isEmpty == false) ? nextAfterName : nil
+    }
+
+    public var hasMoreEntries: Bool { nextAfterName != nil }
+}
+
 public protocol CacheControlClient: Sendable {
     func getServerInfo() async throws -> CacheServerSummary
     func getResolverSettings() async throws -> ResolverSettingsSnapshot
@@ -51,6 +78,12 @@ public protocol CacheControlClient: Sendable {
     ) async throws -> BilibiliLoginSession
     func getBilibiliLoginSession(id: String) async throws -> BilibiliLoginSession
     func listCacheRoots() async throws -> [CacheRoot]
+    func listLocalMediaEntries(
+        rootID: String,
+        relativeDirectory: String,
+        afterName: String?,
+        pageSize: Int
+    ) async throws -> LocalMediaEntriesPage
     func getHLSCacheStatus() async throws -> HLSCacheStatus
     func getHLSPlaybackReadiness(_ request: HLSPlaybackReadinessRequest) async throws -> HLSPlaybackReadiness
     func getHLSRenditionCatalog(_ request: HLSRenditionCatalogRequest) async throws -> HLSRenditionCatalog
@@ -63,6 +96,12 @@ public protocol CacheControlClient: Sendable {
         pageToken: String,
         pageSize: Int,
         searchText: String?
+    ) async throws -> CacheLibraryItemsPage
+    func listLibraryItemsPage(
+        pageToken: String,
+        pageSize: Int,
+        searchText: String?,
+        excludeReadOnly: Bool
     ) async throws -> CacheLibraryItemsPage
     func getPlaybackSource(itemID: String, variantID: String) async throws -> CachePlaybackSource
     func deleteLibraryItem(id: String) async throws -> Bool
@@ -217,6 +256,11 @@ public struct CacheControlClientUnsupportedOperation: Error, Equatable, Sendable
         message: "Folder browsing is not supported by this cache server."
     )
 
+    public static let localMediaBrowsing = CacheControlClientUnsupportedOperation(
+        code: "local_media_browsing",
+        message: "Local media browsing is not supported by this cache server."
+    )
+
     public static let bilibiliPgcBrowse = CacheControlClientUnsupportedOperation(
         code: "bilibili_pgc_browse",
         message: "Bilibili PGC browsing is not supported by this cache server."
@@ -312,6 +356,15 @@ public extension CacheControlClient {
         pageSize: Int = 100
     ) async throws -> MediaDirectoryChildrenPage {
         throw CacheControlClientUnsupportedOperation.mediaDirectoryFolderBrowsing
+    }
+
+    func listLocalMediaEntries(
+        rootID: String,
+        relativeDirectory: String,
+        afterName: String? = nil,
+        pageSize: Int = 50
+    ) async throws -> LocalMediaEntriesPage {
+        throw CacheControlClientUnsupportedOperation.localMediaBrowsing
     }
 
     func checkHealth() async throws -> CacheHealthStatus {
@@ -426,6 +479,15 @@ public extension CacheControlClient {
         searchText: String? = nil
     ) async throws -> CacheLibraryItemsPage {
         try await listLibraryItemsPage(pageToken: "", pageSize: pageSize, searchText: searchText)
+    }
+
+    func listLibraryItemsPage(
+        pageToken: String,
+        pageSize: Int,
+        searchText: String?,
+        excludeReadOnly: Bool
+    ) async throws -> CacheLibraryItemsPage {
+        try await listLibraryItemsPage(pageToken: pageToken, pageSize: pageSize, searchText: searchText)
     }
 
     func createBilibiliPlaybackTask(

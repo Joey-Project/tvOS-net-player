@@ -314,6 +314,10 @@ public struct CacheServerSummary: Equatable, Sendable {
     public var supportsHLSPlaybackReaderBinding: Bool {
         capabilities.contains(CacheServerCapability.hlsPlaybackReaderBinding)
     }
+
+    public var supportsLocalMediaBrowsing: Bool {
+        capabilities.contains(CacheServerCapability.localMediaBrowsing)
+    }
 }
 
 public struct ResolverRegion: RawRepresentable, CaseIterable, Equatable, Hashable, Identifiable, Sendable {
@@ -491,6 +495,7 @@ public enum CacheServerCapability {
     public static let bilibiliPgcBrowse = "bilibiliPgcBrowse"
     public static let bilibiliPgcCatalog = "bilibiliPgcCatalog"
     public static let bilibiliPgcSearch = "bilibiliPgcSearch"
+    public static let localMediaBrowsing = "localMediaBrowsing"
 }
 
 public struct BilibiliPgcTitle: Equatable, Sendable {
@@ -910,6 +915,7 @@ public struct CacheRoot: Identifiable, Equatable, Sendable {
     public let writable: Bool
     public let freeBytes: Int64
     public let totalBytes: Int64
+    public let localMediaLabel: String?
 
     public init(
         id: String,
@@ -918,7 +924,8 @@ public struct CacheRoot: Identifiable, Equatable, Sendable {
         path: String,
         writable: Bool,
         freeBytes: Int64,
-        totalBytes: Int64
+        totalBytes: Int64,
+        localMediaLabel: String? = nil
     ) {
         self.id = id
         self.label = label
@@ -927,6 +934,7 @@ public struct CacheRoot: Identifiable, Equatable, Sendable {
         self.writable = writable
         self.freeBytes = freeBytes
         self.totalBytes = totalBytes
+        self.localMediaLabel = localMediaLabel
     }
 
     public var displayLabel: String {

@@ -13,15 +13,18 @@ struct ContentView: View {
     @ObservedObject var discoveryModel: CacheServerDiscoveryViewModel
     @ObservedObject var bilibiliModel: BilibiliTaskViewModel
     @ObservedObject var bilibiliLoginModel: BilibiliLoginViewModel
+    @StateObject private var localMediaModel = LocalMediaLibraryViewModel()
     @StateObject private var pgcBrowseModel = BilibiliPgcBrowseViewModel()
     @Environment(\.scenePhase) private var scenePhase
     @State private var pendingDeleteItem: CacheLibraryItem?
     @State private var selectedHomeTab: HomeTab
+    @State private var isCacheManagementPresented = false
     @State private var activeFullscreen: FullscreenRoute?
     @State private var presentedFullscreenRoute: FullscreenRoute?
     @State private var mediaDirectoryPresentation: MediaDirectorySettingsPresentation?
     @State private var mediaDirectoryExitRequestID: UUID?
     @Namespace private var mediaDirectoryFocusScope
+    @Namespace private var cacheManagementFocusScope
     @State private var pgcBrowsePresentationID = UUID()
     @State private var pgcResolutionTask: Task<Void, Never>?
     @State private var pgcResolutionPresentationID: UUID?
@@ -51,8 +54,10 @@ struct ContentView: View {
     @State private var needsSavedPlaybackRevalidation = false
     @State private var hasAttemptedInitialConfiguredRefresh = false
     @State private var isPlaybackPresentationPending = false
-    @State private var playbackReturnTab: HomeTab = .cache
+    @State private var playbackReturnTab: HomeTab = .settings
     @State private var playbackReturnFocus: FocusedControl = .cacheLibraryOpen
+    @State private var isLocalMediaPlaybackPreparing = false
+    @State private var localMediaPlaybackError: String?
     @State private var retainedFullscreenPosition: RetainedFullscreenPosition?
     @State private var fullscreenResumeAttempt: FullscreenResumeAttempt?
     @State private var fullscreenResumeFailure: String?
@@ -79,7 +84,7 @@ struct ContentView: View {
         case anime
         case movies
         case documentaries
-        case cache
+        case localMedia
         case settings
 
         var id: String { rawValue }
@@ -127,8 +132,14 @@ struct ContentView: View {
     private enum FocusedControl: Hashable {
         case cacheServerField
         case refreshButton
+        case localMediaRefresh
+        case localMediaAdd
+        case localMediaBack
+        case localMediaRoot(String)
+        case localMediaFolder(String)
+        case localMediaFile(String)
+        case cacheManagementOpen
         case cacheLibraryOpen
-        case mediaDirectoryAdd
         case mediaDirectorySettings
         case resumeActivePlayback(HomeTab)
         case animeTimetableOpen
@@ -225,10 +236,16 @@ struct ContentView: View {
     var body: some View {
         ZStack {
             settingsSheetsHomeTabView
-                .opacity(mediaDirectoryPresentation == nil ? 1 : 0)
-                .allowsHitTesting(mediaDirectoryPresentation == nil)
-                .disabled(mediaDirectoryPresentation != nil)
-                .accessibilityHidden(mediaDirectoryPresentation != nil)
+                .opacity(mediaDirectoryPresentation == nil && !isCacheManagementPresented ? 1 : 0)
+                .allowsHitTesting(mediaDirectoryPresentation == nil && !isCacheManagementPresented)
+                .disabled(mediaDirectoryPresentation != nil || isCacheManagementPresented)
+                .accessibilityHidden(mediaDirectoryPresentation != nil || isCacheManagementPresented)
+            if isCacheManagementPresented {
+                cacheManagementContent
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Color.black.ignoresSafeArea())
+                    .zIndex(1)
+            }
             if let presentation = mediaDirectoryPresentation {
                 MediaDirectorySettingsSheet(
                     endpoint: presentation.endpoint,
@@ -236,7 +253,7 @@ struct ContentView: View {
                     exitRequestID: mediaDirectoryExitRequestID,
                     onClose: { closeMediaDirectorySettings(presentation) }
                 ) {
-                    _ = await cacheModel.refresh()
+                    await refreshAfterMediaDirectorySave()
                 }
                 .focusScope(mediaDirectoryFocusScope)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -249,6 +266,9 @@ struct ContentView: View {
             }
         }
         .background(Color.black.ignoresSafeArea())
+        .fullScreenCover(item: $activeFullscreen, onDismiss: handleFullscreenDismissal) { route in
+            fullscreenDestination(for: route)
+        }
         .sheet(isPresented: $isMovieFiltersPresented) {
             BilibiliMovieFiltersSheet(model: pgcBrowseModel) { query in
                 Task { await pgcBrowseModel.applyMovieQuery(query) }
@@ -283,9 +303,6 @@ struct ContentView: View {
 
     private var settingsSheetsHomeTabView: some View {
         navigationObservedHomeTabView
-            .fullScreenCover(item: $activeFullscreen, onDismiss: handleFullscreenDismissal) { route in
-                fullscreenDestination(for: route)
-            }
             .sheet(isPresented: $isLoginQRPresented) {
                 bilibiliLoginQRSheet
             }
@@ -313,9 +330,9 @@ struct ContentView: View {
                 }
                 .tag(HomeTab.documentaries)
 
-            cacheTabContent
-                .tabItem { Label("Cache", systemImage: "externaldrive").accessibilityIdentifier("home-tab-cache") }
-                .tag(HomeTab.cache)
+            localMediaContent
+                .tabItem { Label("Local Media", systemImage: "folder").accessibilityIdentifier("home-tab-local-media") }
+                .tag(HomeTab.localMedia)
 
             settingsTabContent
                 .tabItem { Label("Settings", systemImage: "gearshape").accessibilityIdentifier("home-tab-settings") }
@@ -342,6 +359,12 @@ struct ContentView: View {
             }
             .onChange(of: cacheModel.bilibiliPgcBrowseEndpoint) { _, endpoint in
                 handlePgcBrowseEndpointChange(endpoint)
+            }
+            .onChange(of: cacheModel.localMediaBrowseEndpoint) { _, endpoint in
+                localMediaModel.invalidateEndpoint(endpoint)
+            }
+            .onChange(of: cacheModel.cacheRoots) { _, _ in
+                localMediaModel.reset()
             }
             .onChange(of: bilibiliLoginModel.verificationQRPayload) { _, payload in
                 isLoginQRPresented = payload != nil
@@ -491,7 +514,7 @@ struct ContentView: View {
     private func matchesPgcTab(_ tab: HomeTab) -> Bool {
         switch tab {
         case .anime, .movies, .documentaries: true
-        case .cache, .settings: false
+        case .localMedia, .settings: false
         }
     }
 
@@ -519,6 +542,93 @@ struct ContentView: View {
         )
     }
 
+    private func presentCacheManagement() {
+        guard canPresentFullscreen, !isPlaybackPresentationPending else { return }
+        isCacheManagementPresented = true
+        focusedControl = .cacheLibraryOpen
+    }
+
+    private func closeCacheManagement() {
+        guard isCacheManagementPresented, activeFullscreen == nil else { return }
+        isCacheManagementPresented = false
+        focusedControl = .cacheManagementOpen
+        presentPendingPlaybackIfReady()
+    }
+
+    private func refreshAfterMediaDirectorySave() async {
+        _ = await cacheModel.refresh()
+        localMediaModel.reset()
+        localMediaPlaybackError = nil
+    }
+
+    private func refreshLocalMedia() {
+        localMediaPlaybackError = nil
+        if localMediaModel.currentRoot != nil {
+            Task {
+                await localMediaModel.reload()
+                focusFirstLocalMediaEntry()
+            }
+        } else {
+            Task {
+                _ = await cacheModel.refresh()
+                localMediaModel.invalidateEndpoint(cacheModel.localMediaBrowseEndpoint)
+            }
+        }
+    }
+
+    private func openLocalMediaRoot(_ root: CacheRoot) {
+        guard let endpoint = cacheModel.localMediaBrowseEndpoint else { return }
+        localMediaPlaybackError = nil
+        Task {
+            await localMediaModel.openRoot(root, endpoint: endpoint)
+            focusFirstLocalMediaEntry()
+        }
+    }
+
+    private func openLocalMediaFolder(_ entry: LocalMediaEntry) {
+        guard entry.isDirectory, !localMediaModel.isLoading else { return }
+        localMediaPlaybackError = nil
+        Task {
+            await localMediaModel.openFolder(entry)
+            focusFirstLocalMediaEntry()
+        }
+    }
+
+    private func focusFirstLocalMediaEntry() {
+        guard let entry = localMediaModel.entries.first else {
+            focusedControl = .localMediaBack
+            return
+        }
+        focusedControl =
+            entry.isDirectory
+            ? .localMediaFolder(entry.relativePath)
+            : .localMediaFile(entry.relativePath)
+    }
+
+    private func goBackInLocalMedia() {
+        guard let root = localMediaModel.currentRoot else { return }
+        guard localMediaModel.canGoBack else {
+            localMediaModel.reset()
+            focusedControl = .localMediaRoot(root.id)
+            return
+        }
+
+        Task {
+            guard let focusName = await localMediaModel.goBack() else {
+                focusedControl = .localMediaBack
+                return
+            }
+            let parent = localMediaModel.currentRelativeDirectory
+            let path = parent.isEmpty ? focusName : "\(parent)/\(focusName)"
+            focusedControl = .localMediaFolder(path)
+        }
+    }
+
+    private func handleLocalMediaExit() {
+        guard localMediaModel.currentRoot != nil else { return }
+        goBackInLocalMedia()
+    }
+
     private func requestMediaDirectoryClose() {
         mediaDirectoryExitRequestID = UUID()
     }
@@ -543,54 +653,209 @@ struct ContentView: View {
         }
     }
 
-    private var cacheTabContent: some View {
-        ScrollView(.vertical) {
-            VStack(alignment: .leading, spacing: 24) {
-                Text("Cache")
-                    .font(.title2.weight(.semibold))
-                Text(cacheModel.statusMessage)
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .accessibilityIdentifier("cache-tab-status")
-                mediaDirectoryEntry
-                nativeListOpeners
-                Divider()
-                bilibiliControls
+    private var cacheManagementContent: some View {
+        VStack(spacing: 0) {
+            nativeListHeader(title: "Cache", closeID: "cache-management-close") {
+                closeCacheManagement()
             }
-            .padding(.horizontal, 72)
-            .padding(.vertical, 42)
+            ScrollView(.vertical) {
+                VStack(alignment: .leading, spacing: 24) {
+                    Text(cacheModel.statusMessage)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .accessibilityIdentifier("cache-tab-status")
+                    nativeListOpeners
+                    Divider()
+                    bilibiliControls
+                }
+                .padding(.horizontal, 72)
+                .padding(.vertical, 32)
+            }
+            .accessibilityIdentifier("cache-tab-content")
         }
-        .accessibilityIdentifier("cache-tab-content")
+        .accessibilityIdentifier("cache-management-content")
+        .focusScope(cacheManagementFocusScope)
+        .defaultFocus($focusedControl, .cacheLibraryOpen)
+        .onExitCommand { closeCacheManagement() }
+        .preferredColorScheme(.dark)
     }
 
-    private var mediaDirectoryEntry: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Button {
-                presentMediaDirectorySettings(
-                    startInFolderBrowser: true,
-                    returnFocus: .mediaDirectoryAdd
-                )
-            } label: {
-                Label("Add Media Folder", systemImage: "folder.badge.plus")
+    private var localMediaContent: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 20) {
+                Text("Local Media")
+                    .font(.title2.weight(.semibold))
                     .frame(maxWidth: .infinity, alignment: .leading)
+                Button {
+                    refreshLocalMedia()
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .frame(width: 54, height: 54)
+                }
+                .buttonStyle(.bordered)
+                .focused($focusedControl, equals: .localMediaRefresh)
+                .accessibilityLabel("Refresh Local Media")
+                .accessibilityIdentifier("local-media-refresh")
+                Button {
+                    presentMediaDirectorySettings(
+                        startInFolderBrowser: true,
+                        returnFocus: .localMediaAdd
+                    )
+                } label: {
+                    Label("Add Media Folder", systemImage: "folder.badge.plus")
+                }
+                .buttonStyle(.borderedProminent)
+                .focused($focusedControl, equals: .localMediaAdd)
+                .disabled(cacheModel.mediaDirectorySettingsEndpoint == nil)
+                .accessibilityIdentifier("local-media-add-folder")
             }
-            .buttonStyle(.borderedProminent)
-            .focused($focusedControl, equals: .mediaDirectoryAdd)
-            .disabled(cacheModel.mediaDirectorySettingsEndpoint == nil)
-            .accessibilityIdentifier("media-directory-add")
-            .accessibilityHint("Connect to a cache server that supports media folders in Settings.")
+            .padding(.horizontal, 72)
+            .padding(.vertical, 24)
 
-            if cacheModel.mediaDirectorySettingsEndpoint == nil {
-                Text("Connect to a supported cache server in Settings to add a media folder.")
-                    .font(.caption)
+            List {
+                if localMediaModel.currentRoot == nil {
+                    localMediaRootsSection
+                } else {
+                    localMediaEntriesSections
+                }
+
+                if isLocalMediaPlaybackPreparing {
+                    Section {
+                        ProgressView(cacheModel.statusMessage)
+                    }
+                } else if let localMediaPlaybackError {
+                    Section {
+                        Text(localMediaPlaybackError)
+                            .foregroundStyle(.red)
+                            .accessibilityIdentifier("local-media-playback-error")
+                    }
+                }
+            }
+            .accessibilityIdentifier("local-media-content")
+        }
+        .defaultFocus($focusedControl, .localMediaRefresh)
+        .onExitCommand(perform: handleLocalMediaExit)
+        .preferredColorScheme(.dark)
+    }
+
+    @ViewBuilder
+    private var localMediaRootsSection: some View {
+        Section("Media Folders") {
+            if cacheModel.isLoading {
+                ProgressView("Loading Media Folders")
+            } else if cacheModel.localMediaBrowseEndpoint == nil {
+                if !cacheModel.hasServerAddress {
+                    Text("No cache server connected.")
+                        .foregroundStyle(.secondary)
+                } else if let errorMessage = cacheModel.errorMessage {
+                    Text(errorMessage)
+                        .foregroundStyle(.red)
+                } else {
+                    Text("This cache server does not support Local Media browsing.")
+                        .foregroundStyle(.secondary)
+                }
+            } else {
+                let roots = cacheModel.cacheRoots.filter { !$0.writable && $0.localMediaLabel != nil }
+                if roots.isEmpty {
+                    Text("No local media folders are configured.")
+                        .foregroundStyle(.secondary)
+                }
+                ForEach(roots) { root in
+                    let label = root.localMediaLabel ?? root.displayLabel
+                    Button {
+                        openLocalMediaRoot(root)
+                    } label: {
+                        Label(label, systemImage: "folder")
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .focused($focusedControl, equals: .localMediaRoot(root.id))
+                    .accessibilityLabel("\(label), read only")
+                    .accessibilityIdentifier("local-media-root")
+                    .disabled(localMediaModel.isLoading)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var localMediaEntriesSections: some View {
+        Section {
+            Button(action: goBackInLocalMedia) {
+                Label("Back", systemImage: "chevron.left")
+            }
+            .focused($focusedControl, equals: .localMediaBack)
+            .accessibilityIdentifier("local-media-back")
+            if let root = localMediaModel.currentRoot {
+                let relativeDirectory = localMediaModel.currentRelativeDirectory
+                let label = root.localMediaLabel ?? root.displayLabel
+                Text(relativeDirectory.isEmpty ? label : "\(label) / \(relativeDirectory)")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+        }
+
+        Section("Contents") {
+            if localMediaModel.isLoading && localMediaModel.entries.isEmpty {
+                ProgressView("Loading Local Media")
+            }
+            if !localMediaModel.isLoading,
+                localMediaModel.entries.isEmpty,
+                localMediaModel.errorMessage == nil
+            {
+                Text("This folder is empty.")
                     .foregroundStyle(.secondary)
             }
+            ForEach(localMediaModel.entries) { entry in
+                localMediaEntryRow(entry)
+            }
+            if localMediaModel.isLoadingMore {
+                ProgressView("Loading More")
+            } else if localMediaModel.canLoadMore {
+                Button {
+                    Task { await localMediaModel.loadMore() }
+                } label: {
+                    Label("Load More", systemImage: "arrow.down.circle")
+                }
+                .accessibilityIdentifier("local-media-load-more")
+            }
+            if let errorMessage = localMediaModel.errorMessage {
+                Text(errorMessage)
+                    .foregroundStyle(.red)
+                    .accessibilityIdentifier("local-media-error")
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func localMediaEntryRow(_ entry: LocalMediaEntry) -> some View {
+        if let item = entry.item {
+            Button {
+                playLocalMediaItem(item, entry: entry)
+            } label: {
+                Label(entry.name, systemImage: "play.rectangle")
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .focused($focusedControl, equals: .localMediaFile(entry.relativePath))
+            .accessibilityLabel(entry.name)
+            .accessibilityIdentifier("local-media-file")
+            .disabled(isLocalMediaPlaybackPreparing || !item.hasPlayableVariant)
+        } else {
+            Button {
+                openLocalMediaFolder(entry)
+            } label: {
+                Label(entry.name, systemImage: "folder")
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .focused($focusedControl, equals: .localMediaFolder(entry.relativePath))
+            .accessibilityIdentifier("local-media-folder")
+            .disabled(localMediaModel.isLoading)
         }
     }
 
     private var nativeListOpeners: some View {
         VStack(alignment: .leading, spacing: 8) {
-            resumeActivePlaybackButton(in: .cache)
+            resumeActivePlaybackButton(in: .settings)
 
             Button {
                 presentFullscreen(.cacheLibrary)
@@ -666,6 +931,15 @@ struct ContentView: View {
                     .accessibilityIdentifier("cache-server-refresh")
                     .disabled(!cacheModel.canRefresh)
                     .focused($focusedControl, equals: .refreshButton)
+
+                    Button {
+                        presentCacheManagement()
+                    } label: {
+                        Label("Cache", systemImage: "externaldrive")
+                    }
+                    .buttonStyle(.bordered)
+                    .focused($focusedControl, equals: .cacheManagementOpen)
+                    .accessibilityIdentifier("settings-cache-open")
 
                     if cacheModel.supportsResolverSettingsWrite,
                         cacheModel.resolverSettingsEndpoint != nil
@@ -968,7 +1242,7 @@ struct ContentView: View {
                 returnFocus = .pgcMovieSeason(title.seasonID)
             case .documentaries:
                 returnFocus = .pgcCatalogSeason(.documentary, title.seasonID)
-            case .cache, .settings:
+            case .localMedia, .settings:
                 returnFocus = .cacheLibraryOpen
             }
         } else {
@@ -992,7 +1266,7 @@ struct ContentView: View {
                 list = .documentaryCatalog
                 returnTab = .documentaries
                 returnFocus = .pgcCatalogSeason(.documentary, title.seasonID)
-            case .cache, .settings:
+            case .localMedia, .settings:
                 return
             }
         }
@@ -1252,7 +1526,11 @@ struct ContentView: View {
                         HStack(spacing: 16) {
                             Button {
                                 Task {
-                                    await playCachedItem(item)
+                                    await playCachedItem(
+                                        item,
+                                        returningTo: selectedHomeTab,
+                                        focus: .cacheLibraryOpen
+                                    )
                                     dismissFullscreen(.cacheLibrary)
                                 }
                             } label: {
@@ -2880,7 +3158,11 @@ struct ContentView: View {
         presentPendingPlaybackIfReady()
     }
 
-    private func playCachedItem(_ item: CacheLibraryItem) async {
+    private func playCachedItem(
+        _ item: CacheLibraryItem,
+        returningTo tab: HomeTab,
+        focus: FocusedControl
+    ) async {
         let manualInteractionSequence = model.manualInteractionSequence
         guard let url = await cacheModel.playbackURL(for: item) else {
             return
@@ -2895,8 +3177,41 @@ struct ContentView: View {
         bilibiliModel.clearPlaybackStatus()
         cacheModel.finishPreparedPlayback(for: item, didStartPlayback: didStartPlayback)
         if didStartPlayback {
-            armPlaybackPresentation(returningTo: .cache, focus: .cacheLibraryOpen)
+            armPlaybackPresentation(returningTo: tab, focus: focus)
             await refreshPlaybackProgressStatus()
+        }
+    }
+
+    private func playLocalMediaItem(_ item: CacheLibraryItem, entry: LocalMediaEntry) {
+        guard !isLocalMediaPlaybackPreparing else { return }
+        isLocalMediaPlaybackPreparing = true
+        localMediaPlaybackError = nil
+        let manualInteractionSequence = model.manualInteractionSequence
+
+        Task {
+            guard let url = await cacheModel.playbackURL(for: item) else {
+                localMediaPlaybackError = cacheModel.errorMessage ?? cacheModel.statusMessage
+                isLocalMediaPlaybackPreparing = false
+                focusedControl = .localMediaFile(entry.relativePath)
+                return
+            }
+
+            let didStartPlayback = model.loadTransient(
+                streamURLText: url.absoluteString,
+                progressContext: playbackProgressContext(for: item, playbackURL: url),
+                ifManualInteractionSequenceMatches: manualInteractionSequence
+            )
+            bilibiliModel.clearPlaybackStatus()
+            isLocalMediaPlaybackPreparing = false
+            if didStartPlayback {
+                armPlaybackPresentation(
+                    returningTo: .localMedia,
+                    focus: .localMediaFile(entry.relativePath)
+                )
+                await refreshPlaybackProgressStatus()
+            } else {
+                focusedControl = .localMediaFile(entry.relativePath)
+            }
         }
     }
 
@@ -2994,7 +3309,7 @@ struct ContentView: View {
     private func playBilibiliTaskResult(_ result: BilibiliTaskResultPresentation) async {
         let didStart = startBilibiliTaskResult(
             result,
-            returningTo: .cache,
+            returningTo: .settings,
             focus: .bilibiliResultsOpen,
             manualInteractionSequence: model.manualInteractionSequence
         )

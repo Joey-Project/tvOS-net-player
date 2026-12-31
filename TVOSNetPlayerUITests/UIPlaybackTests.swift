@@ -22,6 +22,7 @@ final class UIPlaybackTests: XCTestCase {
 
             let addressVariable =
                 name.contains("testRemoteConnectPageSelectAndPlayRealFixture")
+                    || name.contains("testLocalMediaBrowsesNestedFixtureAndKeepsCacheSeparate")
                 ? "UI_E2E_SERVER_ADDRESS"
                 : "UI_E2E_TASK_SERVER_ADDRESS"
             guard
@@ -117,9 +118,9 @@ final class UIPlaybackTests: XCTestCase {
             "The app did not load the first real catalog page. Status: \(accessibilityDescription(libraryStatus))"
         )
 
-        XCTAssertTrue(selectCacheTabFromSettings(), "The connected cache tab did not become selectable.")
-        let cacheRoot = identifiedElement("cache-tab-content")
-        XCTAssertTrue(isVisible(cacheRoot), "The connected Cache tab content is not visible.")
+        XCTAssertTrue(openCacheSettingsPage(), "The connected Cache page did not become selectable in Settings.")
+        let cacheRoot = app.scrollViews.matching(identifier: "cache-management-content").element
+        XCTAssertTrue(isVisible(cacheRoot), "The connected Cache settings page is not visible.")
         XCTAssertTrue(app.textFields["bilibili-source"].exists, "Bilibili work must remain accessible in Cache.")
         let cacheOpener = app.buttons["cache-library-open"]
         XCTAssertTrue(cacheOpener.exists, "The library opener must remain accessible in Cache.")
@@ -191,9 +192,9 @@ final class UIPlaybackTests: XCTestCase {
                 + accessibilityDescription(timeline)
         )
         remote.press(.menu)
-        assertReturnedToCacheTab(origin: fixture, fallback: cacheOpener)
+        assertReturnedToCachePage(origin: fixture, fallback: cacheOpener)
 
-        let resumePlayback = app.buttons["resume-active-playback"]
+        let resumePlayback = cacheRoot.buttons["resume-active-playback"]
         XCTAssertTrue(
             resumePlayback.waitForExistence(timeout: 5),
             "Cache must expose Resume Playback while the dismissed player is retained."
@@ -234,7 +235,196 @@ final class UIPlaybackTests: XCTestCase {
         )
         XCTAssertGreaterThan(resumedProgress, firstResumedSample)
         remote.press(.menu)
-        assertReturnedToCacheTab(origin: resumePlayback, fallback: cacheOpener)
+        assertReturnedToCachePage(origin: resumePlayback, fallback: cacheOpener)
+    }
+
+    func testLocalMediaBrowsesNestedFixtureAndKeepsCacheSeparate() throws {
+        let remote = XCUIRemote.shared
+        let addressField = app.textFields["cache-server-address"]
+        XCTAssertTrue(addressField.waitForExistence(timeout: 20))
+        XCTAssertTrue(waitUntil(timeout: 10) { addressField.hasFocus })
+        XCTAssertTrue(serverAddressIsEmpty(addressField))
+        remote.press(.select)
+        addressField.typeText(serverAddress)
+        addressField.typeText("\n")
+
+        let keyboard = app.keyboards.firstMatch
+        if keyboard.exists {
+            remote.press(.menu)
+        }
+        XCTAssertTrue(waitUntil(timeout: 10) { !keyboard.exists })
+        let refresh = app.buttons["cache-server-refresh"]
+        let libraryStatus = app.staticTexts["cache-library-status"]
+        XCTAssertTrue(waitUntil(timeout: 60) { refresh.exists && refresh.isEnabled })
+        XCTAssertTrue(focusDown(until: refresh, limit: 3))
+        remote.press(.select)
+        XCTAssertTrue(
+            waitUntil(timeout: 60) { status(libraryStatus, contains: "Loaded 50 cached item(s)") },
+            "The isolated cache server did not finish connecting. " + accessibilityDescription(libraryStatus)
+        )
+
+        let settingsTab = homeTab(identifier: "home-tab-settings", label: "Settings")
+        let localMediaTab = homeTab(identifier: "home-tab-local-media", label: "Local Media")
+        XCTAssertTrue(localMediaTab.waitForExistence(timeout: 10))
+        XCTAssertTrue(focusHomeTabFromContent(settingsTab))
+        remote.press(.left)
+        XCTAssertTrue(waitUntil(timeout: 5) { localMediaTab.hasFocus })
+        remote.press(.select)
+        let localMediaContent = identifiedElement("local-media-content")
+        let localMediaRoot = app.buttons["local-media-root"]
+        XCTAssertTrue(
+            waitUntil(timeout: 15) { isVisible(localMediaContent) && isVisible(localMediaRoot) },
+            "Local Media did not show its imported native list."
+        )
+        XCTAssertEqual(localMediaRoot.label, "ReadOnlyMedia, read only")
+
+        let refreshLocal = app.buttons["local-media-refresh"]
+        let addFolder = app.buttons["local-media-add-folder"]
+        if !addFolder.hasFocus {
+            XCTAssertTrue(focusDown(until: refreshLocal, limit: 4))
+            remote.press(.right)
+        }
+        XCTAssertTrue(waitUntil(timeout: 5) { addFolder.hasFocus })
+        remote.press(.select)
+
+        let pickerRoots = app.buttons.matching(
+            NSPredicate(format: "identifier BEGINSWITH %@", "media-directory-root-")
+        )
+        let pickerRoot = pickerRoots.firstMatch
+        XCTAssertTrue(pickerRoot.waitForExistence(timeout: 20))
+        XCTAssertEqual(pickerRoots.count, 1, "The isolated server must expose exactly its configured picker root.")
+        XCTAssertTrue(pickerRoot.identifier.hasSuffix("/LanMediaBrowseRoot"))
+
+        let firstPickerFolder = app.buttons["media-directory-child-Local Media Picker"]
+        XCTAssertTrue(
+            waitUntil(timeout: 20) { listButtonHasFocus("media-directory-child-Local Media Picker") },
+            "The loaded picker root did not focus its first folder. " + accessibilityDescription(firstPickerFolder)
+        )
+        remote.press(.select)
+        let nestedPickerFolder = app.buttons["media-directory-child-Nested Picker Folder"]
+        XCTAssertTrue(
+            waitUntil(timeout: 20) { listButtonHasFocus("media-directory-child-Nested Picker Folder") },
+            "The loaded nested picker directory did not focus its first folder. "
+                + accessibilityDescription(nestedPickerFolder)
+        )
+        remote.press(.select)
+
+        let addThisFolder = app.buttons["media-directory-add-folder"]
+        let parentFolder = app.buttons["media-directory-parent-folder"]
+        XCTAssertTrue(
+            waitUntil(timeout: 20) { listButtonHasFocus("media-directory-add-folder") },
+            "An empty picker directory should focus Add this Folder. " + accessibilityDescription(addThisFolder)
+        )
+        XCTAssertTrue(parentFolder.exists && parentFolder.isEnabled)
+        remote.press(.up)
+        XCTAssertTrue(waitUntil(timeout: 5) { listButtonHasFocus("media-directory-parent-folder") })
+
+        let pickerDone = app.buttons["media-directory-done"]
+        remote.press(.menu)
+        XCTAssertTrue(
+            waitUntil(timeout: 15) { !pickerDone.exists && isVisible(localMediaContent) },
+            "Closing the unmodified folder picker did not return to Local Media."
+        )
+        XCTAssertTrue(waitUntil(timeout: 5) { addFolder.hasFocus })
+        XCTAssertTrue(
+            focusDownToListButton("local-media-root", limit: 3),
+            "Remote Down from Add Media Folder did not reach the registered directory."
+        )
+        remote.press(.select)
+        let nestedFolder = app.buttons.matching(identifier: "local-media-folder")
+            .matching(NSPredicate(format: "label CONTAINS[c] %@", "Nested"))
+            .firstMatch
+
+        XCTAssertTrue(
+            waitUntil(timeout: 20) { nestedFolder.exists && nestedFolder.isEnabled },
+            "The imported media root did not expose its nested folder. " + accessibilityDescription(nestedFolder)
+        )
+        XCTAssertTrue(waitUntil(timeout: 5) { listButtonHasFocus("local-media-folder") })
+        remote.press(.select)
+
+        let fixtureFile = app.buttons.matching(identifier: "local-media-file")
+            .matching(NSPredicate(format: "label CONTAINS[c] %@", "Fixture 055"))
+            .firstMatch
+        XCTAssertTrue(
+            waitUntil(timeout: 20) { fixtureFile.exists && fixtureFile.isEnabled },
+            "The nested imported folder did not expose Fixture 055. " + accessibilityDescription(fixtureFile)
+        )
+        XCTAssertTrue(waitUntil(timeout: 5) { listButtonHasFocus("local-media-file") })
+        remote.press(.select)
+
+        let timeline = fullscreenElement("playback-timeline")
+        let playbackState = fullscreenElement("playback-state")
+        XCTAssertTrue(timeline.waitForExistence(timeout: 25))
+        XCTAssertTrue(playbackState.waitForExistence(timeout: 25))
+        XCTAssertTrue(waitUntilTimelineState(playbackState, equals: "playing", timeout: 30))
+        XCTAssertTrue(isVisible(assertNativeFullscreenPlayer()))
+        let playbackCheckpoint = try XCTUnwrap(waitForTimeline(timeout: 30) { $0 >= 2 })
+        let advancingCheckpoint = try XCTUnwrap(
+            waitForTimeline(timeout: 10) { $0 >= playbackCheckpoint + 1 },
+            "The imported Fixture 055 did not advance in the fullscreen player. " + accessibilityDescription(timeline)
+        )
+        XCTAssertGreaterThan(advancingCheckpoint, playbackCheckpoint)
+
+        remote.press(.menu)
+        let localMediaBack = app.buttons["local-media-back"]
+        XCTAssertTrue(
+            waitUntil(timeout: 10) {
+                !identifiedElement("player-fullscreen").exists && isVisible(localMediaContent)
+                    && fixtureFile.exists && localMediaBack.exists
+            },
+            "Playback did not return to the same nested Local Media folder."
+        )
+        XCTAssertTrue(
+            waitUntil(timeout: 5) { listButtonHasFocus("local-media-file") },
+            "Remote focus did not return to the imported fixture after playback. "
+                + accessibilityDescription(fixtureFile)
+        )
+
+        XCTAssertTrue(focusHomeTabFromContent(localMediaTab))
+        remote.press(.right)
+        XCTAssertTrue(waitUntil(timeout: 5) { settingsTab.hasFocus })
+        remote.press(.select)
+        XCTAssertTrue(waitUntil(timeout: 10) { isVisible(identifiedElement("settings-tab-content")) })
+        XCTAssertTrue(openCacheSettingsPage(), "Cache did not open as its separate Settings subpage.")
+        let cacheManagement = app.scrollViews.matching(identifier: "cache-management-content").element
+        XCTAssertTrue(isVisible(cacheManagement))
+        XCTAssertFalse(isVisible(localMediaContent), "The Local Media tab must not remain visible on the Cache page.")
+        let cacheOpener = app.buttons["cache-library-open"]
+        XCTAssertTrue(cacheOpener.exists)
+        XCTAssertTrue(app.textFields["bilibili-source"].exists)
+        XCTAssertTrue(moveFocus(until: cacheOpener, direction: .down, limit: 40))
+        remote.press(.select)
+        let cacheList = identifiedElement("cache-library-list")
+        let cacheListStatus = identifiedElement("cache-library-list-status")
+        XCTAssertTrue(waitUntil(timeout: 10) { cacheList.exists })
+        let cacheSearch = cacheList.textFields["cache-library-search"]
+        let reload = cacheList.buttons["cache-library-search-submit"]
+        if !reload.hasFocus {
+            XCTAssertTrue(focusDown(until: cacheSearch, limit: 4))
+            remote.press(.right)
+        }
+        XCTAssertTrue(waitUntil(timeout: 5) { reload.hasFocus && reload.isEnabled })
+        remote.press(.select)
+        XCTAssertTrue(
+            waitUntil(timeout: 30) { status(cacheListStatus, contains: "Loaded 50 cached item(s)") },
+            "The local-media import changed the isolated cache page. " + accessibilityDescription(cacheListStatus)
+        )
+        let cachedItems = cacheList.buttons.matching(identifier: "cache-library-item")
+        remote.press(.left)
+        XCTAssertTrue(waitUntil(timeout: 5) { cacheSearch.hasFocus })
+        // Search both copies by their shared title; the pagination case covers all 55 cache rows.
+        remote.press(.select)
+        cacheSearch.typeText("Fixture 055")
+        cacheSearch.typeText("\n")
+        if keyboard.exists { remote.press(.menu) }
+        XCTAssertTrue(
+            waitUntil(timeout: 30) {
+                status(cacheListStatus, contains: "Loaded 1 cached item(s) matching \"Fixture 055\"")
+            },
+            "Searching the shared title must exclude the read-only Local Media copy."
+        )
+        let cachedFixture = cachedItems.matching(NSPredicate(format: "label CONTAINS[c] %@", "Fixture 055"))
+        XCTAssertEqual(cachedFixture.count, 1, "The cached original should appear once without its read-only copy.")
     }
 
     func testAutomaticTaskWatchRecoversWithoutResubmission() throws {
@@ -367,7 +557,7 @@ final class UIPlaybackTests: XCTestCase {
         )
 
         XCUIRemote.shared.press(.menu)
-        assertReturnedToCacheTab(origin: play, fallback: app.buttons["bilibili-results-open"])
+        assertReturnedToCachePage(origin: play, fallback: app.buttons["bilibili-results-open"])
         let recoveredResults = openResultsList(deadline: reconnectDeadline)
         XCTAssertTrue(
             waitUntil(timeout: max(0, reconnectDeadline.timeIntervalSinceNow)) {
@@ -495,7 +685,7 @@ final class UIPlaybackTests: XCTestCase {
         )
 
         XCUIRemote.shared.press(.menu)
-        assertReturnedToCacheTab(origin: play, fallback: app.buttons["bilibili-results-open"])
+        assertReturnedToCachePage(origin: play, fallback: app.buttons["bilibili-results-open"])
         let reconciledResults = openResultsList(deadline: reconciliationDeadline)
         XCTAssertTrue(
             waitUntil(timeout: max(0, reconciliationDeadline.timeIntervalSinceNow)) {
@@ -590,7 +780,8 @@ final class UIPlaybackTests: XCTestCase {
         let animeTab = homeTab(identifier: "home-tab-anime", label: "Anime")
         let moviesTab = homeTab(identifier: "home-tab-movies", label: "Movies")
         let documentariesTab = homeTab(identifier: "home-tab-documentaries", label: "Documentaries")
-        let cacheTab = homeTab(identifier: "home-tab-cache", label: "Cache")
+        let localMediaTab = homeTab(identifier: "home-tab-local-media", label: "Local Media")
+        let settingsTab = homeTab(identifier: "home-tab-settings", label: "Settings")
         XCTAssertTrue(animeRoot.waitForExistence(timeout: 25), "Relaunch should restore the Anime native list root.")
         XCTAssertTrue(isVisible(animeRoot))
         XCTAssertFalse(
@@ -617,9 +808,15 @@ final class UIPlaybackTests: XCTestCase {
         XCTAssertTrue(isVisible(identifiedElement("documentary-index-list")))
         XCTAssertTrue(focusHomeTabFromContent(documentariesTab))
         XCUIRemote.shared.press(.right)
-        XCTAssertTrue(waitUntil(timeout: 5) { cacheTab.hasFocus })
+        XCTAssertTrue(waitUntil(timeout: 5) { localMediaTab.hasFocus })
         XCUIRemote.shared.press(.select)
-        XCTAssertTrue(waitUntil(timeout: 10) { isVisible(identifiedElement("cache-tab-content")) })
+        XCTAssertTrue(waitUntil(timeout: 10) { isVisible(identifiedElement("local-media-content")) })
+        XCTAssertTrue(focusHomeTabFromContent(localMediaTab))
+        XCUIRemote.shared.press(.right)
+        XCTAssertTrue(waitUntil(timeout: 5) { settingsTab.hasFocus })
+        XCUIRemote.shared.press(.select)
+        XCTAssertTrue(waitUntil(timeout: 10) { isVisible(identifiedElement("settings-tab-content")) })
+        XCTAssertTrue(openCacheSettingsPage())
         let restoredResultsDeadline = Date().addingTimeInterval(75)
         guard
             waitUntil(
@@ -634,7 +831,9 @@ final class UIPlaybackTests: XCTestCase {
 
         let resultsOpener = app.buttons["bilibili-results-open"]
         XCTAssertTrue(
-            moveFocus(until: resultsOpener, direction: .down, limit: 80, deadline: restoredResultsDeadline),
+            moveFocusUsingRemote(
+                until: resultsOpener, directions: [.up, .down], limitPerDirection: 20, deadline: restoredResultsDeadline
+            ),
             "Remote focus could not reach the explicit task-results navigation control. "
                 + taskWatchFocusDescription(target: resultsOpener)
         )
@@ -792,9 +991,9 @@ final class UIPlaybackTests: XCTestCase {
         let anime = homeTab(identifier: "home-tab-anime", label: "Anime")
         let movies = homeTab(identifier: "home-tab-movies", label: "Movies")
         let documentaries = homeTab(identifier: "home-tab-documentaries", label: "Documentaries")
-        let cache = homeTab(identifier: "home-tab-cache", label: "Cache")
+        let localMedia = homeTab(identifier: "home-tab-local-media", label: "Local Media")
         let settings = homeTab(identifier: "home-tab-settings", label: "Settings")
-        XCTAssertTrue(anime.exists && movies.exists && documentaries.exists && cache.exists && settings.exists)
+        XCTAssertTrue(anime.exists && movies.exists && documentaries.exists && localMedia.exists && settings.exists)
         XCTAssertTrue(isVisible(identifiedElement("settings-tab-content")))
         XCTAssertTrue(addressField.hasFocus, "The disconnected fixture must begin in Settings with address focus.")
         XCTAssertTrue(
@@ -802,7 +1001,7 @@ final class UIPlaybackTests: XCTestCase {
             "Remote focus could not reach the native Settings tab from its server field."
         )
 
-        for expected in [cache, documentaries, movies, anime] {
+        for expected in [localMedia, documentaries, movies, anime] {
             remote.press(.left)
             XCTAssertTrue(waitUntil(timeout: 3) { expected.hasFocus }, "Remote left did not focus the expected tab.")
         }
@@ -825,20 +1024,29 @@ final class UIPlaybackTests: XCTestCase {
 
         XCTAssertTrue(focusHomeTabFromContent(documentaries))
         remote.press(.right)
-        XCTAssertTrue(waitUntil(timeout: 3) { cache.hasFocus })
+        XCTAssertTrue(waitUntil(timeout: 3) { localMedia.hasFocus })
         remote.press(.select)
-        XCTAssertTrue(isVisible(identifiedElement("cache-tab-content")))
-        XCTAssertTrue(app.textFields["bilibili-source"].exists)
-        XCTAssertTrue(app.buttons["cache-library-open"].exists)
-
-        XCTAssertTrue(focusHomeTabFromContent(cache))
+        XCTAssertTrue(isVisible(identifiedElement("local-media-content")))
+        XCTAssertTrue(focusHomeTabFromContent(localMedia))
         remote.press(.right)
         XCTAssertTrue(waitUntil(timeout: 3) { settings.hasFocus })
         remote.press(.select)
         XCTAssertTrue(isVisible(identifiedElement("settings-tab-content")))
         XCTAssertTrue(
             moveFocus(until: addressField, direction: .down, limit: 30),
-            "Returning to Settings did not restore actionable server-field focus."
+            "Selecting Settings after Local Media did not restore actionable server-field focus."
+        )
+        XCTAssertTrue(openCacheSettingsPage())
+        let cacheRoot = app.scrollViews.matching(identifier: "cache-management-content").element
+        XCTAssertTrue(isVisible(cacheRoot))
+        XCTAssertTrue(app.textFields["bilibili-source"].exists)
+        let cacheLibrary = app.buttons["cache-library-open"]
+        XCTAssertTrue(waitUntil(timeout: 5) { cacheLibrary.exists && cacheLibrary.hasFocus })
+        remote.press(.menu)
+        XCTAssertTrue(waitUntil(timeout: 10) { !isVisible(cacheRoot) && addressField.isEnabled })
+        XCTAssertTrue(
+            moveFocus(until: addressField, direction: .up, limit: 3),
+            "Returning from the disconnected Cache page did not restore Settings navigation."
         )
     }
 
@@ -874,24 +1082,49 @@ final class UIPlaybackTests: XCTestCase {
         tab.exists && tab.hasFocus || moveFocus(until: tab, direction: .up, limit: 30)
     }
 
-    private func selectCacheTabFromSettings() -> Bool {
+    private func openCacheSettingsPage() -> Bool {
+        let cacheRoot = app.scrollViews.matching(identifier: "cache-management-content").element
+        if isVisible(cacheRoot) { return true }
         let settings = homeTab(identifier: "home-tab-settings", label: "Settings")
-        let cache = homeTab(identifier: "home-tab-cache", label: "Cache")
-        guard settings.exists && cache.exists else { return false }
+        guard settings.exists else { return false }
         guard focusHomeTabFromContent(settings) else { return false }
-        XCUIRemote.shared.press(.left)
-        guard waitUntil(timeout: 5, condition: { cache.hasFocus }) else { return false }
+        let settingsRoot = identifiedElement("settings-tab-content")
+        if !isVisible(settingsRoot) {
+            XCUIRemote.shared.press(.select)
+            guard waitUntil(timeout: 10, condition: { isVisible(settingsRoot) }) else { return false }
+        }
+        let cacheOpener = app.buttons["settings-cache-open"]
+        guard waitUntil(timeout: 10, condition: { cacheOpener.exists && cacheOpener.isEnabled }) else { return false }
+        let addressField = app.textFields["cache-server-address"]
+        let refresh = app.buttons["cache-server-refresh"]
+        if !cacheOpener.hasFocus {
+            if !addressField.hasFocus && !refresh.hasFocus {
+                guard moveFocus(until: addressField, direction: .down, limit: 4) else { return false }
+            }
+            if addressField.hasFocus {
+                XCUIRemote.shared.press(.down)
+            }
+            if !cacheOpener.hasFocus && (addressField.hasFocus || refresh.hasFocus) {
+                XCUIRemote.shared.press(.right)
+            } else if !cacheOpener.hasFocus {
+                XCUIRemote.shared.press(.up)
+                if addressField.hasFocus || refresh.hasFocus {
+                    XCUIRemote.shared.press(.right)
+                }
+            }
+        }
+        guard cacheOpener.hasFocus else { return false }
         XCUIRemote.shared.press(.select)
-        return waitUntil(timeout: 10) { isVisible(identifiedElement("cache-tab-content")) }
+        return waitUntil(timeout: 10) { isVisible(cacheRoot) }
     }
 
-    private func assertReturnedToCacheTab(origin: XCUIElement, fallback: XCUIElement) {
-        let cacheRoot = identifiedElement("cache-tab-content")
+    private func assertReturnedToCachePage(origin: XCUIElement, fallback: XCUIElement) {
+        let cacheRoot = app.scrollViews.matching(identifier: "cache-management-content").element
         XCTAssertTrue(
             waitUntil(timeout: 10) {
                 !identifiedElement("player-fullscreen").exists && isVisible(cacheRoot)
             },
-            "Menu must dismiss fullscreen and return to the same Cache browsing tab."
+            "Menu must dismiss fullscreen and return to the Cache settings page."
         )
         let originFocused =
             origin.exists && origin.isEnabled
@@ -959,7 +1192,7 @@ final class UIPlaybackTests: XCTestCase {
             remote.press(.menu)
         }
         XCTAssertTrue(waitUntil(timeout: 10) { !app.keyboards.firstMatch.exists })
-        XCTAssertTrue(selectCacheTabFromSettings(), "The Bilibili controls must be reachable in the Cache tab.")
+        XCTAssertTrue(openCacheSettingsPage(), "The Bilibili controls must be reachable in the Cache settings page.")
 
         let sourceField = app.textFields["bilibili-source"]
         XCTAssertTrue(sourceField.waitForExistence(timeout: 15))
@@ -1018,7 +1251,7 @@ final class UIPlaybackTests: XCTestCase {
             "The production Connect flow did not persist the fixture endpoint. "
                 + accessibilityDescription(libraryStatus)
         )
-        XCTAssertTrue(selectCacheTabFromSettings(), "The Bilibili controls must be reachable in the Cache tab.")
+        XCTAssertTrue(openCacheSettingsPage(), "The Bilibili controls must be reachable in the Cache settings page.")
 
         let sourceField = app.textFields["bilibili-source"]
         XCTAssertTrue(
@@ -1184,15 +1417,31 @@ final class UIPlaybackTests: XCTestCase {
         moveFocus(until: element, direction: .down, limit: limit)
     }
 
+    private func listButtonHasFocus(_ identifier: String) -> Bool {
+        if app.buttons.matching(identifier: identifier).allElementsBoundByIndex.contains(where: { $0.hasFocus }) {
+            return true
+        }
+        // tvOS may assign focus to the native list cell rather than its nested button.
+        return app.cells.containing(.button, identifier: identifier).allElementsBoundByIndex.contains { $0.hasFocus }
+    }
+
+    private func focusDownToListButton(_ identifier: String, limit: Int) -> Bool {
+        for _ in 0..<limit {
+            if listButtonHasFocus(identifier) { return true }
+            XCUIRemote.shared.press(.down)
+        }
+        return listButtonHasFocus(identifier)
+    }
+
     private func openResultsList(deadline: Date? = nil) -> XCUIElement {
         let list = identifiedElement("bilibili-results-list")
         if list.exists { return list }
-        let cacheRoot = identifiedElement("cache-tab-content")
+        let cacheRoot = app.scrollViews.matching(identifier: "cache-management-content").element
         let opener = app.buttons["bilibili-results-open"]
         let sourceField = app.textFields["bilibili-source"]
         let submit = app.buttons["bilibili-submit"]
         let direction: XCUIRemote.Button = sourceField.hasFocus || submit.hasFocus ? .up : .down
-        XCTAssertTrue(isVisible(cacheRoot), "Task results can only open from the Cache tab.")
+        XCTAssertTrue(isVisible(cacheRoot), "Task results can only open from the Cache settings page.")
         XCTAssertTrue(
             moveFocus(until: opener, direction: direction, limit: 100, deadline: deadline),
             "Remote focus could not reach the explicit task-results opener. "
